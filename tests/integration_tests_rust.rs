@@ -147,6 +147,7 @@ async fn channel_open_fails_when_funds_insufficient() {
 			120000,
 			None,
 			None,
+			None,
 		)
 	);
 }
@@ -188,6 +189,7 @@ async fn open_channel_reserves_its_inputs_until_the_wallet_syncs() {
 			node_b.node_id(),
 			node_b.listening_addresses().unwrap().first().unwrap().clone(),
 			100_000,
+			None,
 			None,
 			None,
 		)
@@ -239,13 +241,20 @@ async fn open_channel_fee_does_not_spend_anchor_reserve() {
 	let address_b = node_b.listening_addresses().unwrap().first().unwrap().clone();
 	assert_eq!(
 		Err(NodeError::InsufficientFunds),
-		node_a.open_channel(node_b.node_id(), address_b.clone(), channel_amount_sat, None, None)
+		node_a.open_channel(
+			node_b.node_id(),
+			address_b.clone(),
+			channel_amount_sat,
+			None,
+			None,
+			None,
+		)
 	);
 	assert!(node_a.list_channels().is_empty());
 
 	// With room for the fee, the channel opens and the reserve stays on-chain.
 	node_a
-		.open_channel(node_b.node_id(), address_b, channel_amount_sat - 1_000, None, None)
+		.open_channel(node_b.node_id(), address_b, channel_amount_sat - 1_000, None, None, None)
 		.unwrap();
 	let funding_txo = expect_channel_pending_event!(node_a, node_b.node_id());
 	expect_channel_pending_event!(node_b, node_a.node_id());
@@ -289,7 +298,7 @@ async fn open_channel_fund_max_without_anchor_reserve() {
 
 	// Funding with all of our funds is the most the funding fee check allows, so it must pass.
 	let address_a = node_a.listening_addresses().unwrap().first().unwrap().clone();
-	node_b.open_channel_fund_max(node_a.node_id(), address_a, None, None, None).unwrap();
+	node_b.open_channel_fund_max(node_a.node_id(), address_a, None, None, None, None).unwrap();
 	let funding_txo = expect_channel_pending_event!(node_b, node_a.node_id());
 	expect_channel_pending_event!(node_a, node_b.node_id());
 	wait_for_tx(&electrsd.client, funding_txo.txid).await;
@@ -349,7 +358,8 @@ async fn open_channel_fee_check_leaves_out_unconfirmed_deposits() {
 			address_b.clone(),
 			premine_amount_sat - anchor_reserve_sat,
 			None,
-			None
+			None,
+			None,
 		)
 	);
 
@@ -360,6 +370,7 @@ async fn open_channel_fee_check_leaves_out_unconfirmed_deposits() {
 			node_b.node_id(),
 			address_b,
 			premine_amount_sat - anchor_reserve_sat - 1_000,
+			None,
 			None,
 			None,
 		)
@@ -397,7 +408,7 @@ async fn open_channel_fund_max_retains_anchor_reserve() {
 	node_b.sync_wallets().unwrap();
 
 	let address_b = node_b.listening_addresses().unwrap().first().unwrap().clone();
-	node_a.open_channel_fund_max(node_b.node_id(), address_b, None, None, None).unwrap();
+	node_a.open_channel_fund_max(node_b.node_id(), address_b, None, None, None, None).unwrap();
 	let funding_txo = expect_channel_pending_event!(node_a, node_b.node_id());
 	expect_channel_pending_event!(node_b, node_a.node_id());
 	wait_for_tx(&electrsd.client, funding_txo.txid).await;
@@ -447,7 +458,7 @@ async fn open_channel_fund_max_retains_small_anchor_reserve() {
 	node_b.sync_wallets().unwrap();
 
 	let address_b = node_b.listening_addresses().unwrap().first().unwrap().clone();
-	node_a.open_channel_fund_max(node_b.node_id(), address_b, None, None, None).unwrap();
+	node_a.open_channel_fund_max(node_b.node_id(), address_b, None, None, None, None).unwrap();
 	let funding_txo = expect_channel_pending_event!(node_a, node_b.node_id());
 	expect_channel_pending_event!(node_b, node_a.node_id());
 	wait_for_tx(&electrsd.client, funding_txo.txid).await;
@@ -498,7 +509,14 @@ async fn open_channel_fund_max_from_utxos_too_small_for_the_reserve() {
 	let address_b = node_b.listening_addresses().unwrap().first().unwrap().clone();
 	assert_eq!(
 		Err(NodeError::InsufficientFunds),
-		node_a.open_channel_fund_max(node_b.node_id(), address_b, None, None, Some(vec![outpoint]))
+		node_a.open_channel_fund_max(
+			node_b.node_id(),
+			address_b,
+			None,
+			None,
+			Some(vec![outpoint]),
+			None,
+		)
 	);
 	assert!(node_a.list_channels().is_empty());
 
@@ -552,7 +570,7 @@ async fn open_channel_fund_max_from_utxos_leaves_change_for_the_reserve() {
 
 	let address_b = node_b.listening_addresses().unwrap().first().unwrap().clone();
 	node_a
-		.open_channel_fund_max(node_b.node_id(), address_b, None, None, Some(vec![outpoint]))
+		.open_channel_fund_max(node_b.node_id(), address_b, None, None, Some(vec![outpoint]), None)
 		.unwrap();
 	let funding_txo = expect_channel_pending_event!(node_a, node_b.node_id());
 	expect_channel_pending_event!(node_b, node_a.node_id());
@@ -627,6 +645,7 @@ async fn open_channel_with_utxos_counts_a_given_unconfirmed_deposit() {
 			None,
 			None,
 			vec![outpoint],
+			None,
 		)
 		.unwrap();
 	let funding_txo = expect_channel_pending_event!(node_a, node_b.node_id());
@@ -674,7 +693,7 @@ async fn open_channel_fund_max_from_a_given_unconfirmed_deposit() {
 
 	let address_b = node_b.listening_addresses().unwrap().first().unwrap().clone();
 	node_a
-		.open_channel_fund_max(node_b.node_id(), address_b, None, None, Some(vec![outpoint]))
+		.open_channel_fund_max(node_b.node_id(), address_b, None, None, Some(vec![outpoint]), None)
 		.unwrap();
 	let funding_txo = expect_channel_pending_event!(node_a, node_b.node_id());
 	expect_channel_pending_event!(node_b, node_a.node_id());
@@ -744,6 +763,7 @@ async fn open_channel_with_utxos_fee_must_fit_the_utxos() {
 			None,
 			None,
 			vec![small_outpoint],
+			None,
 		)
 	);
 	assert!(node_a.list_channels().is_empty());
@@ -757,6 +777,7 @@ async fn open_channel_with_utxos_fee_must_fit_the_utxos() {
 			None,
 			None,
 			vec![small_outpoint],
+			None,
 		)
 		.unwrap();
 	let funding_txo = expect_channel_pending_event!(node_a, node_b.node_id());
@@ -825,6 +846,7 @@ async fn open_channel_with_utxos_reserve_counts_only_their_fee() {
 			None,
 			None,
 			vec![large_outpoint],
+			None,
 		)
 		.unwrap();
 	let funding_txo = expect_channel_pending_event!(node_a, node_b.node_id());
@@ -3923,11 +3945,11 @@ fn start_without_reachable_chain_source() {
 	let peer_id = node.node_id();
 	let peer_address = node.listening_addresses().unwrap().first().unwrap().clone();
 	assert_eq!(
-		node.open_channel(peer_id, peer_address.clone(), 100_000, None, None),
+		node.open_channel(peer_id, peer_address.clone(), 100_000, None, None, None),
 		Err(NodeError::FeerateEstimationUpdateFailed)
 	);
 	assert_eq!(
-		node.open_channel_fund_max(peer_id, peer_address, None, None, None),
+		node.open_channel_fund_max(peer_id, peer_address, None, None, None, None),
 		Err(NodeError::FeerateEstimationUpdateFailed)
 	);
 	let dummy_channel_id = ldk_node::UserChannelId(0);

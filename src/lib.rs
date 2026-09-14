@@ -54,7 +54,7 @@
 //!
 //! 	let node_id = PublicKey::from_str("NODE_ID").unwrap();
 //! 	let node_addr = SocketAddress::from_str("IP_ADDR:PORT").unwrap();
-//! 	node.open_channel(node_id, node_addr, 10000, None, None).unwrap();
+//! 	node.open_channel(node_id, node_addr, 10000, None, None, None).unwrap();
 //!
 //! 	let event = node.wait_next_event();
 //! 	println!("EVENT: {:?}", event);
@@ -1169,11 +1169,14 @@ impl Node {
 		&self, node_id: PublicKey, address: SocketAddress, channel_amount: FundingAmount,
 		push_to_counterparty_msat: Option<u64>, channel_config: Option<ChannelConfig>,
 		announce_for_forwarding: bool, utxos: Option<Vec<OutPoint>>,
+		fee_rate: Option<bitcoin::FeeRate>,
 	) -> Result<UserChannelId, Error> {
 		if !*self.is_running.read().unwrap() {
 			return Err(Error::NotRunning);
 		}
-		self.fee_estimator.ensure_estimates_available()?;
+		if fee_rate.is_none() {
+			self.fee_estimator.ensure_estimates_available()?;
+		}
 
 		let peer_info = PeerInfo { node_id, address };
 
@@ -1209,6 +1212,7 @@ impl Node {
 			cur_anchor_reserve_sats,
 			new_channel_reserve_sats,
 			utxos.as_deref(),
+			fee_rate,
 		)?;
 		if let FundingAmount::Max = channel_amount {
 			log_info!(
@@ -1319,13 +1323,15 @@ impl Node {
 	/// [`AnchorChannelsConfig::per_channel_reserve_sats`] is available and will be retained before
 	/// opening the channel.
 	///
-	/// As the funding transaction's fee is paid from the same on-chain funds, `channel_amount_sats`
-	/// can be at most what funding the channel with all of them would add at our fee estimate for
-	/// channel funding, while retaining the anchor reserve. Otherwise, this fails with
-	/// [`Error::InsufficientFunds`].
+	/// If `fee_rate` is set it will be used on the funding transaction. Otherwise we'll retrieve
+	/// a reasonable estimate from the configured chain source.
 	///
-	/// Returns [`Error::FeerateEstimationUpdateFailed`] if the node started without fee rate
-	/// estimates and no fee rate update has succeeded since.
+	/// As the funding transaction's fee is paid from the same on-chain funds, `channel_amount_sats`
+	/// can be at most what funding the channel with all of them would add at that fee rate, while
+	/// retaining the anchor reserve. Otherwise, this fails with [`Error::InsufficientFunds`].
+	///
+	/// If `fee_rate` is not set and the node started without fee rate estimates, this returns
+	/// [`Error::FeerateEstimationUpdateFailed`] until a fee rate update succeeds.
 	///
 	/// Returns a [`UserChannelId`] allowing to locally keep track of the channel.
 	///
@@ -1333,7 +1339,9 @@ impl Node {
 	pub fn open_channel(
 		&self, node_id: PublicKey, address: SocketAddress, channel_amount_sats: u64,
 		push_to_counterparty_msat: Option<u64>, channel_config: Option<ChannelConfig>,
+		fee_rate: Option<FfiFeeRate>,
 	) -> Result<UserChannelId, Error> {
+		let fee_rate_opt = maybe_map_fee_rate_opt(fee_rate);
 		self.open_channel_inner(
 			node_id,
 			address,
@@ -1342,6 +1350,7 @@ impl Node {
 			channel_config,
 			false,
 			None,
+			fee_rate_opt,
 		)
 	}
 
@@ -1363,13 +1372,15 @@ impl Node {
 	/// [`AnchorChannelsConfig::per_channel_reserve_sats`] is available and will be retained before
 	/// opening the channel.
 	///
-	/// As the funding transaction's fee is paid from the same on-chain funds, `channel_amount_sats`
-	/// can be at most what funding the channel with all of them would add at our fee estimate for
-	/// channel funding, while retaining the anchor reserve. Otherwise, this fails with
-	/// [`Error::InsufficientFunds`].
+	/// If `fee_rate` is set it will be used on the funding transaction. Otherwise we'll retrieve
+	/// a reasonable estimate from the configured chain source.
 	///
-	/// Returns [`Error::FeerateEstimationUpdateFailed`] if the node started without fee rate
-	/// estimates and no fee rate update has succeeded since.
+	/// As the funding transaction's fee is paid from the same on-chain funds, `channel_amount_sats`
+	/// can be at most what funding the channel with all of them would add at that fee rate, while
+	/// retaining the anchor reserve. Otherwise, this fails with [`Error::InsufficientFunds`].
+	///
+	/// If `fee_rate` is not set and the node started without fee rate estimates, this returns
+	/// [`Error::FeerateEstimationUpdateFailed`] until a fee rate update succeeds.
 	///
 	/// Returns a [`UserChannelId`] allowing to locally keep track of the channel.
 	///
@@ -1377,6 +1388,7 @@ impl Node {
 	pub fn open_announced_channel(
 		&self, node_id: PublicKey, address: SocketAddress, channel_amount_sats: u64,
 		push_to_counterparty_msat: Option<u64>, channel_config: Option<ChannelConfig>,
+		fee_rate: Option<FfiFeeRate>,
 	) -> Result<UserChannelId, Error> {
 		if let Err(err) = may_announce_channel(&self.config) {
 			log_error!(self.logger, "Failed to open announced channel as the node hasn't been sufficiently configured to act as a forwarding node: {}", err);
@@ -1385,6 +1397,7 @@ impl Node {
 			});
 		}
 
+		let fee_rate_opt = maybe_map_fee_rate_opt(fee_rate);
 		self.open_channel_inner(
 			node_id,
 			address,
@@ -1393,24 +1406,29 @@ impl Node {
 			channel_config,
 			true,
 			None,
+			fee_rate_opt,
 		)
 	}
 
 	/// Connect to a node and open a new unannounced channel using only the specified UTXOs
 	/// for the funding transaction.
 	///
-	/// As the funding transaction's fee is paid from the same UTXOs, `channel_amount_sats` can be at
-	/// most what funding the channel with all of them would add at our fee estimate for channel
-	/// funding. It also can't exceed what funding it with all of our on-chain funds would add while
-	/// retaining the anchor reserve. Otherwise, this fails with [`Error::InsufficientFunds`].
+	/// If `fee_rate` is set it will be used on the funding transaction. Otherwise we'll retrieve
+	/// a reasonable estimate from the configured chain source.
 	///
-	/// Returns [`Error::FeerateEstimationUpdateFailed`] if the node started without fee rate
-	/// estimates and no fee rate update has succeeded since.
+	/// As the funding transaction's fee is paid from the same UTXOs, `channel_amount_sats` can be at
+	/// most what funding the channel with all of them would add at that fee rate. It also can't
+	/// exceed what funding it with all of our on-chain funds would add while retaining the anchor
+	/// reserve. Otherwise, this fails with [`Error::InsufficientFunds`].
+	///
+	/// If `fee_rate` is not set and the node started without fee rate estimates, this returns
+	/// [`Error::FeerateEstimationUpdateFailed`] until a fee rate update succeeds.
 	pub fn open_channel_with_utxos(
 		&self, node_id: PublicKey, address: SocketAddress, channel_amount_sats: u64,
 		push_to_counterparty_msat: Option<u64>, channel_config: Option<ChannelConfig>,
-		utxos: Vec<OutPoint>,
+		utxos: Vec<OutPoint>, fee_rate: Option<FfiFeeRate>,
 	) -> Result<UserChannelId, Error> {
+		let fee_rate_opt = maybe_map_fee_rate_opt(fee_rate);
 		self.open_channel_inner(
 			node_id,
 			address,
@@ -1419,23 +1437,27 @@ impl Node {
 			channel_config,
 			false,
 			Some(utxos),
+			fee_rate_opt,
 		)
 	}
 
 	/// Connect to a node and open a new announced channel using only the specified UTXOs
 	/// for the funding transaction.
 	///
-	/// As the funding transaction's fee is paid from the same UTXOs, `channel_amount_sats` can be at
-	/// most what funding the channel with all of them would add at our fee estimate for channel
-	/// funding. It also can't exceed what funding it with all of our on-chain funds would add while
-	/// retaining the anchor reserve. Otherwise, this fails with [`Error::InsufficientFunds`].
+	/// If `fee_rate` is set it will be used on the funding transaction. Otherwise we'll retrieve
+	/// a reasonable estimate from the configured chain source.
 	///
-	/// Returns [`Error::FeerateEstimationUpdateFailed`] if the node started without fee rate
-	/// estimates and no fee rate update has succeeded since.
+	/// As the funding transaction's fee is paid from the same UTXOs, `channel_amount_sats` can be at
+	/// most what funding the channel with all of them would add at that fee rate. It also can't
+	/// exceed what funding it with all of our on-chain funds would add while retaining the anchor
+	/// reserve. Otherwise, this fails with [`Error::InsufficientFunds`].
+	///
+	/// If `fee_rate` is not set and the node started without fee rate estimates, this returns
+	/// [`Error::FeerateEstimationUpdateFailed`] until a fee rate update succeeds.
 	pub fn open_announced_channel_with_utxos(
 		&self, node_id: PublicKey, address: SocketAddress, channel_amount_sats: u64,
 		push_to_counterparty_msat: Option<u64>, channel_config: Option<ChannelConfig>,
-		utxos: Vec<OutPoint>,
+		utxos: Vec<OutPoint>, fee_rate: Option<FfiFeeRate>,
 	) -> Result<UserChannelId, Error> {
 		if let Err(err) = may_announce_channel(&self.config) {
 			log_error!(self.logger, "Failed to open announced channel as the node hasn't been sufficiently configured to act as a forwarding node: {}", err);
@@ -1444,6 +1466,7 @@ impl Node {
 			});
 		}
 
+		let fee_rate_opt = maybe_map_fee_rate_opt(fee_rate);
 		self.open_channel_inner(
 			node_id,
 			address,
@@ -1452,6 +1475,7 @@ impl Node {
 			channel_config,
 			true,
 			Some(utxos),
+			fee_rate_opt,
 		)
 	}
 
@@ -1461,12 +1485,17 @@ impl Node {
 	/// If Anchor channels are enabled, the anchor reserve of our existing channels and of the new
 	/// one is retained, as for the other opens.
 	///
-	/// Returns [`Error::FeerateEstimationUpdateFailed`] if the node started without fee rate
-	/// estimates and no fee rate update has succeeded since.
+	/// If `fee_rate` is set it will be used on the funding transaction. Otherwise we'll retrieve
+	/// a reasonable estimate from the configured chain source.
+	///
+	/// If `fee_rate` is not set and the node started without fee rate estimates, this returns
+	/// [`Error::FeerateEstimationUpdateFailed`] until a fee rate update succeeds.
 	pub fn open_channel_fund_max(
 		&self, node_id: PublicKey, address: SocketAddress, push_to_counterparty_msat: Option<u64>,
 		channel_config: Option<ChannelConfig>, utxos: Option<Vec<OutPoint>>,
+		fee_rate: Option<FfiFeeRate>,
 	) -> Result<UserChannelId, Error> {
+		let fee_rate_opt = maybe_map_fee_rate_opt(fee_rate);
 		self.open_channel_inner(
 			node_id,
 			address,
@@ -1475,6 +1504,7 @@ impl Node {
 			channel_config,
 			false,
 			utxos,
+			fee_rate_opt,
 		)
 	}
 
@@ -1484,11 +1514,15 @@ impl Node {
 	/// If Anchor channels are enabled, the anchor reserve of our existing channels and of the new
 	/// one is retained, as for the other opens.
 	///
-	/// Returns [`Error::FeerateEstimationUpdateFailed`] if the node started without fee rate
-	/// estimates and no fee rate update has succeeded since.
+	/// If `fee_rate` is set it will be used on the funding transaction. Otherwise we'll retrieve
+	/// a reasonable estimate from the configured chain source.
+	///
+	/// If `fee_rate` is not set and the node started without fee rate estimates, this returns
+	/// [`Error::FeerateEstimationUpdateFailed`] until a fee rate update succeeds.
 	pub fn open_announced_channel_fund_max(
 		&self, node_id: PublicKey, address: SocketAddress, push_to_counterparty_msat: Option<u64>,
 		channel_config: Option<ChannelConfig>, utxos: Option<Vec<OutPoint>>,
+		fee_rate: Option<FfiFeeRate>,
 	) -> Result<UserChannelId, Error> {
 		if let Err(err) = may_announce_channel(&self.config) {
 			log_error!(self.logger, "Failed to open announced channel as the node hasn't been sufficiently configured to act as a forwarding node: {}", err);
@@ -1497,6 +1531,7 @@ impl Node {
 			});
 		}
 
+		let fee_rate_opt = maybe_map_fee_rate_opt(fee_rate);
 		self.open_channel_inner(
 			node_id,
 			address,
@@ -1505,6 +1540,7 @@ impl Node {
 			channel_config,
 			true,
 			utxos,
+			fee_rate_opt,
 		)
 	}
 
