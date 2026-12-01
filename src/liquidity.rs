@@ -834,10 +834,11 @@ where
 					cur_anchor_reserve_sats.saturating_add(additional_reserve_required);
 				let funding_fee_rate =
 					self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
-				let max_amount = match self
-					.wallet
-					.get_max_funding_amount(total_anchor_reserve_sats, funding_fee_rate)
-				{
+				let max_amount = match self.wallet.get_max_funding_amount(
+					total_anchor_reserve_sats,
+					funding_fee_rate,
+					None,
+				) {
 					Ok(max_amount) => max_amount,
 					Err(e) => {
 						log_error!(

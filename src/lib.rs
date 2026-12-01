@@ -1243,7 +1243,7 @@ impl Node {
 			let total_anchor_reserve_sats =
 				cur_anchor_reserve_sats.saturating_add(new_channel_reserve_sats);
 			let max_amount =
-				self.wallet.get_max_funding_amount(total_anchor_reserve_sats, fee_rate)?;
+				self.wallet.get_max_funding_amount(total_anchor_reserve_sats, fee_rate, None)?;
 			if amount_sats > max_amount {
 				log_error!(
 					self.logger,
@@ -1481,23 +1481,8 @@ impl Node {
 		// can cover anchor fee-bumping if needed.
 		let reserve: u64 = 0;
 
-		// Use a dummy P2WSH output script (like a real funding output) for size estimation.
-		let dummy_hash = bitcoin::hashes::Hash::from_byte_array([0u8; 32]);
-		let dummy_script = bitcoin::ScriptBuf::new_p2wsh(&dummy_hash);
-
-		let confirmation_target = fee_estimator::ConfirmationTarget::ChannelFunding;
-		let utxos_owned = utxos.map(|u| u.to_vec());
-
-		let max_amount = self.wallet.estimate_max_funding_amount(
-			dummy_script,
-			confirmation_target,
-			reserve,
-			utxos_owned,
-		)?;
-
-		if max_amount == 0 {
-			return Err(Error::InsufficientFunds);
-		}
+		let fee_rate = self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
+		let max_amount = self.wallet.get_max_funding_amount(reserve, fee_rate, utxos)?;
 
 		log_info!(self.logger, "Estimated max channel funding amount: {}sats", max_amount,);
 

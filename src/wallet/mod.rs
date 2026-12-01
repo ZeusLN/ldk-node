@@ -300,79 +300,14 @@ impl Wallet {
 		Ok(tx)
 	}
 
-	/// Estimate the maximum channel funding amount by building a dummy drain transaction
-	/// to the given output script. Returns the amount that would be sent to the funding output.
-	#[allow(deprecated)]
-	pub(crate) fn estimate_max_funding_amount(
-		&self, output_script: ScriptBuf, confirmation_target: ConfirmationTarget,
-		cur_anchor_reserve_sats: u64, utxos: Option<Vec<OutPoint>>,
-	) -> Result<u64, Error> {
-		let fee_rate = self.fee_estimator.estimate_fee_rate(confirmation_target);
-
-		let mut locked_wallet = self.inner.lock().unwrap();
-
-		// If we need to retain an anchor reserve, we can't simply drain.
-		// Instead, build a tx that drains to the funding output while keeping
-		// a change output for the reserve.
-		const DUST_LIMIT_SATS: u64 = 546;
-
-		// Get change address before building tx to avoid borrow conflict.
-		let change_script = if cur_anchor_reserve_sats > DUST_LIMIT_SATS {
-			Some(locked_wallet.peek_address(KeychainKind::Internal, 0).address.script_pubkey())
-		} else {
-			None
-		};
-
-		let output_script_for_find = output_script.clone();
-		let mut tx_builder = locked_wallet.build_tx();
-
-		if let Some(change_script) = change_script {
-			tx_builder
-				.drain_wallet()
-				.drain_to(output_script)
-				.add_recipient(change_script, Amount::from_sat(cur_anchor_reserve_sats))
-				.fee_rate(fee_rate);
-		} else {
-			tx_builder.drain_wallet().drain_to(output_script).fee_rate(fee_rate);
-		}
-
-		if let Some(ref selected_utxos) = utxos {
-			for outpoint in selected_utxos {
-				tx_builder.add_utxo(*outpoint).map_err(|e| {
-					log_error!(self.logger, "Failed to add UTXO {:?}: {}", outpoint, e);
-					Error::OnchainTxCreationFailed
-				})?;
-			}
-			tx_builder.manually_selected_only();
-		}
-
-		let psbt = match tx_builder.finish() {
-			Ok(psbt) => psbt,
-			Err(err) => {
-				log_error!(self.logger, "Failed to estimate max funding amount: {}", err);
-				return Err(err.into());
-			},
-		};
-
-		// Find the drain output (the one paying to our output_script).
-		// Cancel the tx so BDK doesn't reserve the change address.
-		let funding_amount = psbt
-			.unsigned_tx
-			.output
-			.iter()
-			.find(|o| o.script_pubkey == output_script_for_find)
-			.map(|o| o.value.to_sat())
-			.unwrap_or(0);
-
-		locked_wallet.cancel_tx(&psbt.unsigned_tx);
-
-		Ok(funding_amount)
-	}
-
-	/// Returns the maximum amount a channel funding transaction at `fee_rate` could fund with all
-	/// of our funds, while retaining `cur_anchor_reserve_sats`.
+	/// Returns the maximum amount a channel funding transaction at `fee_rate` could fund while
+	/// retaining `cur_anchor_reserve_sats`.
+	///
+	/// If `utxos` is given, the transaction spends exactly those, as a funding transaction built
+	/// from them does. Otherwise it may spend any of our outputs, except those that cost more to
+	/// spend than they hold, which coin selection leaves out too.
 	pub(crate) fn get_max_funding_amount(
-		&self, cur_anchor_reserve_sats: u64, fee_rate: FeeRate,
+		&self, cur_anchor_reserve_sats: u64, fee_rate: FeeRate, utxos: Option<&[OutPoint]>,
 	) -> Result<u64, Error> {
 		let mut locked_wallet = self.inner.lock().unwrap();
 
@@ -387,18 +322,42 @@ impl Wallet {
 			return Err(Error::InsufficientFunds);
 		}
 
+		// A reserve too small for an output of its own is kept back from the funding amount.
 		const DUST_LIMIT_SATS: u64 = 546;
-		let anchor_address = if cur_anchor_reserve_sats > DUST_LIMIT_SATS {
-			Some(locked_wallet.peek_address(KeychainKind::Internal, 0))
+		let (anchor_address, reserve_kept_back_sats) = if cur_anchor_reserve_sats > DUST_LIMIT_SATS
+		{
+			(Some(locked_wallet.peek_address(KeychainKind::Internal, 0)), 0)
 		} else {
-			None
+			(None, cur_anchor_reserve_sats)
+		};
+
+		let uneconomical_outpoints: Vec<OutPoint> = if utxos.is_none() {
+			locked_wallet
+				.list_unspent()
+				.filter(|utxo| !is_economical_input(utxo.txout.value, fee_rate))
+				.map(|utxo| utxo.outpoint)
+				.collect()
+		} else {
+			Vec::new()
 		};
 
 		// Use a dummy P2WSH script (34 bytes) to match the size of a real funding output.
 		let dummy_p2wsh_script = ScriptBuf::new().to_p2wsh();
 
 		let mut tx_builder = locked_wallet.build_tx();
-		tx_builder.drain_wallet().drain_to(dummy_p2wsh_script.clone()).fee_rate(fee_rate);
+		tx_builder.drain_to(dummy_p2wsh_script.clone()).fee_rate(fee_rate);
+		match utxos {
+			Some(utxos) => {
+				tx_builder.add_utxos(utxos).map_err(|e| {
+					log_error!(self.logger, "Failed to add UTXOs {:?}: {}", utxos, e);
+					Error::OnchainTxCreationFailed
+				})?;
+				tx_builder.manually_selected_only();
+			},
+			None => {
+				tx_builder.drain_wallet().unspendable(uneconomical_outpoints);
+			},
+		}
 		if let Some(address_info) = anchor_address {
 			tx_builder.add_recipient(
 				address_info.address.script_pubkey(),
@@ -425,7 +384,8 @@ impl Wallet {
 			.ok_or_else(|| {
 				log_error!(self.logger, "Failed to find drain output in temporary transaction");
 				Error::InsufficientFunds
-			})?;
+			})?
+			.saturating_sub(reserve_kept_back_sats);
 
 		if max_amount < DUST_LIMIT_SATS {
 			log_error!(
@@ -1302,5 +1262,35 @@ impl ChangeDestinationSource for WalletKeysManager {
 				.map(|addr| addr.script_pubkey())
 				.map_err(|_| ())
 		})
+	}
+}
+
+/// The weight of an input spending one of our P2WPKH outputs: outpoint, sequence and an empty
+/// script_sig, plus a witness of the item count, a signature and a public key.
+const P2WPKH_INPUT_WEIGHT_WU: u64 =
+	(32 + 4 + 4 + 1) * WITNESS_SCALE_FACTOR as u64 + (1 + 1 + 72 + 1 + 33);
+
+/// Returns whether an output of ours holding `value` is worth more than spending it costs at
+/// `fee_rate`.
+fn is_economical_input(value: Amount, fee_rate: FeeRate) -> bool {
+	fee_rate.fee_wu(Weight::from_wu(P2WPKH_INPUT_WEIGHT_WU)).map_or(false, |cost| value > cost)
+}
+
+#[cfg(test)]
+mod tests {
+	use bitcoin::{Amount, FeeRate};
+
+	use super::is_economical_input;
+
+	#[test]
+	fn an_input_is_economical_only_above_its_spend_cost() {
+		// 272 WU at 12,500 sat/kW (50 sat/vB) costs 3,400 sats.
+		let fee_rate = FeeRate::from_sat_per_kwu(12_500);
+		assert!(!is_economical_input(Amount::from_sat(2_000), fee_rate));
+		assert!(!is_economical_input(Amount::from_sat(3_400), fee_rate));
+		assert!(is_economical_input(Amount::from_sat(3_401), fee_rate));
+		// At 253 sat/kW, it costs 68.816 sats, rounded up.
+		assert!(!is_economical_input(Amount::from_sat(69), FeeRate::from_sat_per_kwu(253)));
+		assert!(is_economical_input(Amount::from_sat(546), FeeRate::from_sat_per_kwu(253)));
 	}
 }
