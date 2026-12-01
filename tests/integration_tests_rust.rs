@@ -14,7 +14,7 @@ use std::sync::Arc;
 use bitcoin::address::NetworkUnchecked;
 use bitcoin::hashes::sha256::Hash as Sha256Hash;
 use bitcoin::hashes::Hash;
-use bitcoin::{Address, Amount, FeeRate, ScriptBuf, Txid};
+use bitcoin::{Address, Amount, FeeRate, OutPoint, ScriptBuf, Txid};
 use common::logging::{
 	init_log_logger, validate_log_entry, CollectingLogWriter, MultiNodeLogger, TestLogWriter,
 };
@@ -241,6 +241,84 @@ async fn open_channel_fund_max_without_anchor_reserve() {
 	assert_eq!(channel.counterparty_node_id, node_a.node_id());
 	assert!(channel.channel_value_sats > premine_amount_sat - 1_000);
 	assert_eq!(node_b.list_balances().total_onchain_balance_sats, 0);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn open_channel_with_utxos_fee_must_fit_the_utxos() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::Esplora(&electrsd);
+	let (node_a, node_b) = setup_two_nodes(&chain_source, false, true, false);
+
+	// Node A holds a large output and a small one. Node B needs funds of its own to retain an
+	// anchor reserve.
+	let small_utxo_sat = 100_000;
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![
+			node_a.onchain_payment().new_address().unwrap(),
+			node_b.onchain_payment().new_address().unwrap(),
+		],
+		Amount::from_sat(1_000_000),
+	)
+	.await;
+	distribute_funds_unconfirmed(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![node_a.onchain_payment().new_address().unwrap()],
+		Amount::from_sat(small_utxo_sat),
+	)
+	.await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	let small_utxo = node_a
+		.onchain_payment()
+		.list_utxos()
+		.unwrap()
+		.into_iter()
+		.find(|utxo| utxo.value_sats == small_utxo_sat)
+		.unwrap();
+	let small_outpoint =
+		OutPoint { txid: Txid::from_str(&small_utxo.txid).unwrap(), vout: small_utxo.vout };
+
+	// The rest of the wallet could pay the funding fee, but the small output alone can't.
+	let address_b = node_b.listening_addresses().unwrap().first().unwrap().clone();
+	assert_eq!(
+		Err(NodeError::InsufficientFunds),
+		node_a.open_channel_with_utxos(
+			node_b.node_id(),
+			address_b.clone(),
+			small_utxo_sat - 50,
+			None,
+			None,
+			vec![small_outpoint],
+		)
+	);
+	assert!(node_a.list_channels().is_empty());
+
+	// With room for the fee, the channel opens, funded from the small output only.
+	node_a
+		.open_channel_with_utxos(
+			node_b.node_id(),
+			address_b,
+			small_utxo_sat - 1_000,
+			None,
+			None,
+			vec![small_outpoint],
+		)
+		.unwrap();
+	let funding_txo = expect_channel_pending_event!(node_a, node_b.node_id());
+	expect_channel_pending_event!(node_b, node_a.node_id());
+	wait_for_tx(&electrsd.client, funding_txo.txid).await;
+	let funding_tx = electrsd.client.transaction_get(&funding_txo.txid).unwrap();
+	let funding_inputs: Vec<OutPoint> =
+		funding_tx.input.iter().map(|input| input.previous_output).collect();
+	assert_eq!(funding_inputs, vec![small_outpoint]);
 
 	node_a.stop().unwrap();
 	node_b.stop().unwrap();

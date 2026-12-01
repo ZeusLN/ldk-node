@@ -1117,7 +1117,7 @@ impl Node {
 	fn open_channel_inner(
 		&self, node_id: PublicKey, address: SocketAddress, channel_amount_sats: u64,
 		push_to_counterparty_msat: Option<u64>, channel_config: Option<ChannelConfig>,
-		announce_for_forwarding: bool,
+		announce_for_forwarding: bool, utxos: Option<Vec<OutPoint>>,
 	) -> Result<UserChannelId, Error> {
 		if !*self.is_running.read().unwrap() {
 			return Err(Error::NotRunning);
@@ -1150,6 +1150,7 @@ impl Node {
 			total_anchor_channels_reserve_sats(&self.channel_manager, &self.config),
 			new_channel_anchor_reserve_sats(&self.config, &init_features, &node_id),
 			funding_fee_rate,
+			utxos.as_deref(),
 		)?;
 
 		let mut user_config = default_user_config(&self.config);
@@ -1166,6 +1167,11 @@ impl Node {
 
 		let push_msat = push_to_counterparty_msat.unwrap_or(0);
 		let user_channel_id: u128 = rand::rng().random();
+
+		// Recorded before the channel is created, so they're in place for its funding transaction.
+		if let Some(utxos) = utxos {
+			self.pending_funding_utxos.lock().unwrap().insert(user_channel_id, utxos);
+		}
 
 		match self.channel_manager.create_channel(
 			peer_info.node_id,
@@ -1186,6 +1192,7 @@ impl Node {
 			},
 			Err(e) => {
 				log_error!(self.logger, "Failed to initiate channel creation: {:?}", e);
+				self.pending_funding_utxos.lock().unwrap().remove(&user_channel_id);
 				Err(Error::ChannelCreationFailed { message: format!("{:?}", e) })
 			},
 		}
@@ -1258,6 +1265,7 @@ impl Node {
 			push_to_counterparty_msat,
 			channel_config,
 			false,
+			None,
 		)
 	}
 
@@ -1305,40 +1313,40 @@ impl Node {
 			push_to_counterparty_msat,
 			channel_config,
 			true,
+			None,
 		)
 	}
 
 	/// Connect to a node and open a new unannounced channel using only the specified UTXOs
 	/// for the funding transaction.
 	///
-	/// As the funding transaction's fee is paid from the same on-chain funds, `channel_amount_sats`
-	/// can be at most what funding the channel with all of them would add at our fee estimate for
-	/// channel funding, while retaining the anchor reserve. Otherwise, this fails with
-	/// [`Error::InsufficientFunds`].
+	/// As the funding transaction's fee is paid from the same UTXOs, `channel_amount_sats` can be at
+	/// most what funding the channel with all of them would add at our fee estimate for channel
+	/// funding. It also can't exceed what funding it with all of our on-chain funds would add while
+	/// retaining the anchor reserve. Otherwise, this fails with [`Error::InsufficientFunds`].
 	pub fn open_channel_with_utxos(
 		&self, node_id: PublicKey, address: SocketAddress, channel_amount_sats: u64,
 		push_to_counterparty_msat: Option<u64>, channel_config: Option<ChannelConfig>,
 		utxos: Vec<OutPoint>,
 	) -> Result<UserChannelId, Error> {
-		let user_channel_id = self.open_channel_inner(
+		self.open_channel_inner(
 			node_id,
 			address,
 			channel_amount_sats,
 			push_to_counterparty_msat,
 			channel_config,
 			false,
-		)?;
-		self.pending_funding_utxos.lock().unwrap().insert(user_channel_id.0, utxos);
-		Ok(user_channel_id)
+			Some(utxos),
+		)
 	}
 
 	/// Connect to a node and open a new announced channel using only the specified UTXOs
 	/// for the funding transaction.
 	///
-	/// As the funding transaction's fee is paid from the same on-chain funds, `channel_amount_sats`
-	/// can be at most what funding the channel with all of them would add at our fee estimate for
-	/// channel funding, while retaining the anchor reserve. Otherwise, this fails with
-	/// [`Error::InsufficientFunds`].
+	/// As the funding transaction's fee is paid from the same UTXOs, `channel_amount_sats` can be at
+	/// most what funding the channel with all of them would add at our fee estimate for channel
+	/// funding. It also can't exceed what funding it with all of our on-chain funds would add while
+	/// retaining the anchor reserve. Otherwise, this fails with [`Error::InsufficientFunds`].
 	pub fn open_announced_channel_with_utxos(
 		&self, node_id: PublicKey, address: SocketAddress, channel_amount_sats: u64,
 		push_to_counterparty_msat: Option<u64>, channel_config: Option<ChannelConfig>,
@@ -1351,16 +1359,15 @@ impl Node {
 			});
 		}
 
-		let user_channel_id = self.open_channel_inner(
+		self.open_channel_inner(
 			node_id,
 			address,
 			channel_amount_sats,
 			push_to_counterparty_msat,
 			channel_config,
 			true,
-		)?;
-		self.pending_funding_utxos.lock().unwrap().insert(user_channel_id.0, utxos);
-		Ok(user_channel_id)
+			Some(utxos),
+		)
 	}
 
 	/// Connect to a node and open a new unannounced channel, funding it with the maximum
@@ -1370,27 +1377,15 @@ impl Node {
 		channel_config: Option<ChannelConfig>, utxos: Option<Vec<OutPoint>>,
 	) -> Result<UserChannelId, Error> {
 		let channel_amount_sats = self.estimate_max_channel_amount(&node_id, utxos.as_deref())?;
-		let user_channel_id = if let Some(utxos) = utxos {
-			let ucid = self.open_channel_inner(
-				node_id,
-				address,
-				channel_amount_sats,
-				push_to_counterparty_msat,
-				channel_config,
-				false,
-			)?;
-			self.pending_funding_utxos.lock().unwrap().insert(ucid.0, utxos);
-			ucid
-		} else {
-			self.open_channel_inner(
-				node_id,
-				address,
-				channel_amount_sats,
-				push_to_counterparty_msat,
-				channel_config,
-				false,
-			)?
-		};
+		let user_channel_id = self.open_channel_inner(
+			node_id,
+			address,
+			channel_amount_sats,
+			push_to_counterparty_msat,
+			channel_config,
+			false,
+			utxos,
+		)?;
 		self.pending_fund_max.lock().unwrap().insert(user_channel_id.0);
 		Ok(user_channel_id)
 	}
@@ -1409,27 +1404,15 @@ impl Node {
 		}
 
 		let channel_amount_sats = self.estimate_max_channel_amount(&node_id, utxos.as_deref())?;
-		let user_channel_id = if let Some(utxos) = utxos {
-			let ucid = self.open_channel_inner(
-				node_id,
-				address,
-				channel_amount_sats,
-				push_to_counterparty_msat,
-				channel_config,
-				true,
-			)?;
-			self.pending_funding_utxos.lock().unwrap().insert(ucid.0, utxos);
-			ucid
-		} else {
-			self.open_channel_inner(
-				node_id,
-				address,
-				channel_amount_sats,
-				push_to_counterparty_msat,
-				channel_config,
-				true,
-			)?
-		};
+		let user_channel_id = self.open_channel_inner(
+			node_id,
+			address,
+			channel_amount_sats,
+			push_to_counterparty_msat,
+			channel_config,
+			true,
+			utxos,
+		)?;
 		self.pending_fund_max.lock().unwrap().insert(user_channel_id.0);
 		Ok(user_channel_id)
 	}

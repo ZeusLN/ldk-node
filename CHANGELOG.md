@@ -20,9 +20,11 @@
   previously could. (#1223)
 - Opening a channel now accounts for the funding transaction's fee when checking the anchor
   reserve, and fails with `NodeError::InsufficientFunds` if the amount exceeds what funding the
-  channel with all of our on-chain funds would add at our fee estimate. Previously, a high fee
-  estimate could spend part of the anchor reserve, or the funding transaction could fail to be
-  built after the channel had already been negotiated. (#1204)
+  channel with all of our on-chain funds would add at our fee estimate, or, for
+  `Node::open_channel_with_utxos` and `Node::open_announced_channel_with_utxos`, what the given
+  UTXOs would. Previously, a high fee estimate could spend part of the anchor reserve, or the
+  funding transaction could fail to be built after the channel had already been negotiated.
+  (#1204)
 - When acting as an LSPS2 service, we likewise account for the funding transaction's fee when
   checking that a JIT channel can be opened while retaining the anchor reserve. (#1204)
 

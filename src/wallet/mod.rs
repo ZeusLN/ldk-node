@@ -400,12 +400,13 @@ impl Wallet {
 		Ok(max_amount)
 	}
 
-	/// Checks that we can fund a new channel of `amount_sats` at `fee_rate` while retaining the
-	/// anchor reserve of our existing channels, `cur_anchor_reserve_sats`, and of the new one,
-	/// `new_channel_reserve_sats`. Fails with [`Error::InsufficientFunds`] otherwise.
+	/// Checks that we can fund a new channel of `amount_sats` at `fee_rate`, from `utxos` if given,
+	/// while retaining the anchor reserve of our existing channels, `cur_anchor_reserve_sats`, and
+	/// of the new one, `new_channel_reserve_sats`. Fails with [`Error::InsufficientFunds`]
+	/// otherwise.
 	pub(crate) fn check_funds_for_new_channel(
 		&self, amount_sats: u64, cur_anchor_reserve_sats: u64, new_channel_reserve_sats: u64,
-		fee_rate: FeeRate,
+		fee_rate: FeeRate, utxos: Option<&[OutPoint]>,
 	) -> Result<(), Error> {
 		let spendable_amount_sats =
 			self.get_spendable_amount_sats(cur_anchor_reserve_sats).unwrap_or(0);
@@ -433,6 +434,22 @@ impl Wallet {
 				total_anchor_reserve_sats,
 			);
 			return Err(Error::InsufficientFunds);
+		}
+
+		// A funding transaction built from `utxos` spends only those, so they have to cover the
+		// amount and the fee by themselves. The checks above keep the reserve.
+		if let Some(utxos) = utxos {
+			let max_amount = self.get_max_funding_amount(0, fee_rate, Some(utxos))?;
+			if amount_sats > max_amount {
+				log_error!(
+					self.logger,
+					"Unable to create channel due to insufficient funds in the given UTXOs. Requested: {}sats, Maximum: {}sats (fee rate: {} sat/kw)",
+					amount_sats,
+					max_amount,
+					fee_rate.to_sat_per_kwu(),
+				);
+				return Err(Error::InsufficientFunds);
+			}
 		}
 
 		Ok(())

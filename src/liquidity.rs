@@ -815,6 +815,7 @@ where
 							&their_network_key,
 						),
 						funding_fee_rate,
+						None,
 					)
 					.is_err()
 				{
