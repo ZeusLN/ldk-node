@@ -1226,6 +1226,18 @@ async fn run_splice_channel_test(bitcoind_chain_source: bool) {
 	let address = node_b.onchain_payment().new_address().unwrap();
 	let amount_msat = 400_000_000;
 
+	// Node B's on-chain funds can't cover splicing all of them in plus the fee, and it has no
+	// outbound capacity to splice out.
+	assert_eq!(
+		node_b.splice_in(&user_channel_id_b, node_a.node_id(), 5_000_000, None),
+		Err(NodeError::InsufficientFunds),
+	);
+	assert_eq!(
+		node_b.splice_out(&user_channel_id_b, node_a.node_id(), &address, amount_msat / 1000, None),
+		Err(NodeError::InsufficientFunds),
+	);
+
+	// The channel isn't found with the wrong counterparty.
 	assert_eq!(
 		node_b.splice_in(&user_channel_id_b, node_b.node_id(), 5_000_000, None),
 		Err(NodeError::ChannelSplicingFailed),
