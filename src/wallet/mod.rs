@@ -5,6 +5,7 @@
 // http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
 // accordance with one or both of these licenses.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::ops::Deref;
 use std::pin::Pin;
@@ -72,6 +73,9 @@ pub(crate) struct Wallet {
 	payment_store: Arc<PaymentStore>,
 	config: Arc<Config>,
 	logger: Arc<Logger>,
+	// The fee rate each pending channel open was checked at, by `user_channel_id`, which its
+	// funding transaction is built at.
+	funding_fee_rates: Mutex<HashMap<u128, FeeRate>>,
 }
 
 impl Wallet {
@@ -83,7 +87,17 @@ impl Wallet {
 	) -> Self {
 		let inner = Mutex::new(wallet);
 		let persister = Mutex::new(wallet_persister);
-		Self { inner, persister, broadcaster, fee_estimator, payment_store, config, logger }
+		let funding_fee_rates = Mutex::new(HashMap::new());
+		Self {
+			inner,
+			persister,
+			broadcaster,
+			fee_estimator,
+			payment_store,
+			config,
+			logger,
+			funding_fee_rates,
+		}
 	}
 
 	pub(crate) fn get_full_scan_request(&self) -> FullScanRequest<KeychainKind> {
@@ -240,12 +254,27 @@ impl Wallet {
 		Ok(())
 	}
 
+	/// Sets the fee rate the funding transaction of the channel with `user_channel_id` is built at,
+	/// the one its open was checked at.
+	pub(crate) fn set_funding_fee_rate(&self, user_channel_id: u128, fee_rate: FeeRate) {
+		self.funding_fee_rates.lock().unwrap().insert(user_channel_id, fee_rate);
+	}
+
+	pub(crate) fn remove_funding_fee_rate(&self, user_channel_id: u128) {
+		self.funding_fee_rates.lock().unwrap().remove(&user_channel_id);
+	}
+
+	/// Builds the funding transaction of the channel with `user_channel_id` at the fee rate set
+	/// for it, or else at our [`ConfirmationTarget::ChannelFunding`] estimate.
 	#[allow(deprecated)]
 	pub(crate) fn create_funding_transaction(
-		&self, output_script: ScriptBuf, amount: Amount, confirmation_target: ConfirmationTarget,
-		locktime: LockTime, utxos: Option<Vec<OutPoint>>,
+		&self, output_script: ScriptBuf, amount: Amount, user_channel_id: u128, locktime: LockTime,
+		utxos: Option<Vec<OutPoint>>,
 	) -> Result<Transaction, Error> {
-		let fee_rate = self.fee_estimator.estimate_fee_rate(confirmation_target);
+		let fee_rate =
+			self.funding_fee_rates.lock().unwrap().remove(&user_channel_id).unwrap_or_else(|| {
+				self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding)
+			});
 
 		let mut locked_wallet = self.inner.lock().unwrap();
 		let mut tx_builder = locked_wallet.build_tx();

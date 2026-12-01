@@ -36,7 +36,6 @@ use rand::{rng, Rng};
 use crate::config::{may_announce_channel, Config};
 use crate::connection::ConnectionManager;
 use crate::data_store::DataStoreUpdateResult;
-use crate::fee_estimator::ConfirmationTarget;
 use crate::io::{
 	EVENT_QUEUE_PERSISTENCE_KEY, EVENT_QUEUE_PERSISTENCE_PRIMARY_NAMESPACE,
 	EVENT_QUEUE_PERSISTENCE_SECONDARY_NAMESPACE,
@@ -553,8 +552,6 @@ where
 			} => {
 				// Construct the raw transaction with the output that is paid the amount of the
 				// channel.
-				let confirmation_target = ConfirmationTarget::ChannelFunding;
-
 				// We set nLockTime to the current height to discourage fee sniping.
 				let cur_height = self.channel_manager.current_best_block().height;
 				let locktime = LockTime::from_height(cur_height).unwrap_or(LockTime::ZERO);
@@ -570,7 +567,7 @@ where
 				match self.wallet.create_funding_transaction(
 					output_script,
 					channel_amount,
-					confirmation_target,
+					user_channel_id,
 					locktime,
 					pending_utxos,
 				) {
@@ -1535,6 +1532,9 @@ where
 				last_local_balance_msat,
 			} => {
 				log_info!(self.logger, "Channel {} closed due to: {}", channel_id, reason);
+
+				// A channel closed before its funding transaction was built won't need its fee rate.
+				self.wallet.remove_funding_fee_rate(user_channel_id);
 
 				let closed_at_timestamp = SystemTime::now()
 					.duration_since(UNIX_EPOCH)

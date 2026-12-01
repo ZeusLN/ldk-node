@@ -1115,7 +1115,7 @@ impl Node {
 	}
 
 	fn open_channel_inner(
-		&self, node_id: PublicKey, address: SocketAddress, channel_amount_sats: u64,
+		&self, node_id: PublicKey, address: SocketAddress, channel_amount: FundingAmount,
 		push_to_counterparty_msat: Option<u64>, channel_config: Option<ChannelConfig>,
 		announce_for_forwarding: bool, utxos: Option<Vec<OutPoint>>,
 	) -> Result<UserChannelId, Error> {
@@ -1135,16 +1135,31 @@ impl Node {
 			con_cm.connect_peer_if_necessary(con_node_id, con_addr).await
 		})?;
 
+		// The amount and the funds are checked at this fee rate, and the funding transaction is built
+		// at it once the channel is negotiated.
+		let funding_fee_rate =
+			self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
+
+		let channel_amount_sats = match channel_amount {
+			FundingAmount::Exact { amount_sats } => amount_sats,
+			// For fund_max, don't subtract any anchor reserve — the user wants
+			// maximum channel capacity. Existing wallet UTXOs or future deposits
+			// can cover anchor fee-bumping if needed.
+			FundingAmount::Max => {
+				let amount_sats =
+					self.wallet.get_max_funding_amount(0, funding_fee_rate, utxos.as_deref())?;
+				log_info!(self.logger, "Estimated max channel funding amount: {}sats", amount_sats);
+				amount_sats
+			},
+		};
+
 		// Check funds availability after connection (includes anchor reserve and funding fee
-		// calculation). Once the channel is negotiated, the funding transaction is built at our
-		// `ChannelFunding` estimate.
+		// calculation).
 		let init_features = self
 			.peer_manager
 			.peer_by_node_id(&node_id)
 			.ok_or(Error::ConnectionFailed)?
 			.init_features;
-		let funding_fee_rate =
-			self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
 		self.wallet.check_funds_for_new_channel(
 			channel_amount_sats,
 			total_anchor_channels_reserve_sats(&self.channel_manager, &self.config),
@@ -1172,6 +1187,7 @@ impl Node {
 		if let Some(utxos) = utxos {
 			self.pending_funding_utxos.lock().unwrap().insert(user_channel_id, utxos);
 		}
+		self.wallet.set_funding_fee_rate(user_channel_id, funding_fee_rate);
 
 		match self.channel_manager.create_channel(
 			peer_info.node_id,
@@ -1193,6 +1209,7 @@ impl Node {
 			Err(e) => {
 				log_error!(self.logger, "Failed to initiate channel creation: {:?}", e);
 				self.pending_funding_utxos.lock().unwrap().remove(&user_channel_id);
+				self.wallet.remove_funding_fee_rate(user_channel_id);
 				Err(Error::ChannelCreationFailed { message: format!("{:?}", e) })
 			},
 		}
@@ -1261,7 +1278,7 @@ impl Node {
 		self.open_channel_inner(
 			node_id,
 			address,
-			channel_amount_sats,
+			FundingAmount::Exact { amount_sats: channel_amount_sats },
 			push_to_counterparty_msat,
 			channel_config,
 			false,
@@ -1309,7 +1326,7 @@ impl Node {
 		self.open_channel_inner(
 			node_id,
 			address,
-			channel_amount_sats,
+			FundingAmount::Exact { amount_sats: channel_amount_sats },
 			push_to_counterparty_msat,
 			channel_config,
 			true,
@@ -1332,7 +1349,7 @@ impl Node {
 		self.open_channel_inner(
 			node_id,
 			address,
-			channel_amount_sats,
+			FundingAmount::Exact { amount_sats: channel_amount_sats },
 			push_to_counterparty_msat,
 			channel_config,
 			false,
@@ -1362,7 +1379,7 @@ impl Node {
 		self.open_channel_inner(
 			node_id,
 			address,
-			channel_amount_sats,
+			FundingAmount::Exact { amount_sats: channel_amount_sats },
 			push_to_counterparty_msat,
 			channel_config,
 			true,
@@ -1376,11 +1393,10 @@ impl Node {
 		&self, node_id: PublicKey, address: SocketAddress, push_to_counterparty_msat: Option<u64>,
 		channel_config: Option<ChannelConfig>, utxos: Option<Vec<OutPoint>>,
 	) -> Result<UserChannelId, Error> {
-		let channel_amount_sats = self.estimate_max_channel_amount(&node_id, utxos.as_deref())?;
 		let user_channel_id = self.open_channel_inner(
 			node_id,
 			address,
-			channel_amount_sats,
+			FundingAmount::Max,
 			push_to_counterparty_msat,
 			channel_config,
 			false,
@@ -1403,11 +1419,10 @@ impl Node {
 			});
 		}
 
-		let channel_amount_sats = self.estimate_max_channel_amount(&node_id, utxos.as_deref())?;
 		let user_channel_id = self.open_channel_inner(
 			node_id,
 			address,
-			channel_amount_sats,
+			FundingAmount::Max,
 			push_to_counterparty_msat,
 			channel_config,
 			true,
@@ -1415,26 +1430,6 @@ impl Node {
 		)?;
 		self.pending_fund_max.lock().unwrap().insert(user_channel_id.0);
 		Ok(user_channel_id)
-	}
-
-	fn estimate_max_channel_amount(
-		&self, _peer_node_id: &PublicKey, utxos: Option<&[OutPoint]>,
-	) -> Result<u64, Error> {
-		if !*self.is_running.read().unwrap() {
-			return Err(Error::NotRunning);
-		}
-
-		// For fund_max, don't subtract any anchor reserve — the user wants
-		// maximum channel capacity. Existing wallet UTXOs or future deposits
-		// can cover anchor fee-bumping if needed.
-		let reserve: u64 = 0;
-
-		let fee_rate = self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
-		let max_amount = self.wallet.get_max_funding_amount(reserve, fee_rate, utxos)?;
-
-		log_info!(self.logger, "Estimated max channel funding amount: {}sats", max_amount,);
-
-		Ok(max_amount)
 	}
 
 	/// Returns the feerate, in sat/kW, for a splice we initiate: `min_fee_rate` if set, otherwise
@@ -2400,6 +2395,14 @@ impl_writeable_tlv_based!(NodeMetrics, {
 	(8, latest_node_announcement_broadcast_timestamp, option),
 	(10, latest_channel_monitor_archival_height, option),
 });
+
+/// The amount to fund a new channel with.
+enum FundingAmount {
+	/// Exactly `amount_sats`.
+	Exact { amount_sats: u64 },
+	/// The most our on-chain funds, or the given UTXOs, can fund, retaining no anchor reserve.
+	Max,
+}
 
 /// Returns the anchor reserve we retain for a new channel with `peer_node_id`, which supports the
 /// features in `init_features`.

@@ -842,6 +842,9 @@ where
 				config.channel_config.forwarding_fee_base_msat = 0;
 				config.channel_config.forwarding_fee_proportional_millionths = 0;
 
+				// The funding transaction is built at the fee rate the funds were checked at.
+				self.wallet.set_funding_fee_rate(user_channel_id, funding_fee_rate);
+
 				match self.channel_manager.create_channel(
 					their_network_key,
 					channel_amount_sats,
@@ -852,6 +855,7 @@ where
 				) {
 					Ok(_) => {},
 					Err(e) => {
+						self.wallet.remove_funding_fee_rate(user_channel_id);
 						// TODO: We just silently fail here. Eventually we will need to remember
 						// the pending requests and regularly retry opening the channel until we
 						// succeed.
