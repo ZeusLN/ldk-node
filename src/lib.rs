@@ -1233,6 +1233,15 @@ impl Node {
 			splice_amount_sats,
 			funding_feerate_per_kw,
 		);
+		log_debug!(
+			self.logger,
+			"Splice-in takes {}sats from our on-chain wallet: {} inputs worth {}sats, splicing in {}sats at {} sat/kw",
+			required_funds_sats,
+			input_count,
+			inputs_sats,
+			splice_amount_sats,
+			funding_feerate_per_kw,
+		);
 		let cur_anchor_reserve_sats =
 			total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
 		let available_funds_sats =

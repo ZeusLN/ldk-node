@@ -1538,6 +1538,66 @@ async fn splice_in_fee_does_not_spend_anchor_reserve() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn splice_in_wallet_spend_matches_the_splice_transaction() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::Esplora(&electrsd);
+	let logs_a = Arc::new(CollectingLogWriter::new());
+	let mut config_a = random_config(true);
+	config_a.log_writer = TestLogWriter::Custom(logs_a.clone());
+	let node_a = setup_node(&chain_source, config_a);
+	let node_b = setup_node(&chain_source, random_config(true));
+
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![node_a.onchain_payment().new_address().unwrap()],
+		Amount::from_sat(5_000_000),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	open_channel(&node_a, &node_b, 4_000_000, false, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	let user_channel_id_a = expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+
+	// At a fixed feerate, so the spend doesn't depend on the estimate.
+	let onchain_before_sat = node_a.list_balances().total_onchain_balance_sats;
+	let fee_rate = FeeRate::from_sat_per_kwu(2_500);
+	node_a.splice_in(&user_channel_id_a, node_b.node_id(), 100_000, Some(fee_rate.into())).unwrap();
+
+	let txo = expect_splice_pending_event!(node_a, node_b.node_id());
+	expect_splice_pending_event!(node_b, node_a.node_id());
+	wait_for_tx(&electrsd.client, txo.txid).await;
+
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+
+	// The anchor reserve check computes what the splice-in takes from our wallet by copying LDK's
+	// change calculation, so check that it took exactly that.
+	let computed_sat: u64 = logs_a
+		.lines()
+		.iter()
+		.find_map(|line| line.strip_prefix("Splice-in takes ")?.split("sats").next()?.parse().ok())
+		.expect("the splice-in logged what it takes from the wallet");
+	assert_eq!(
+		onchain_before_sat - node_a.list_balances().total_onchain_balance_sats,
+		computed_sat
+	);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn splice_fails_on_stopped_node() {
 	let (_bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = TestChainSource::Esplora(&electrsd);

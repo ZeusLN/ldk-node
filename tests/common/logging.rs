@@ -179,6 +179,11 @@ impl CollectingLogWriter {
 		Self { logs: Mutex::new(Vec::new()) }
 	}
 
+	/// Every message logged so far, in order.
+	pub(crate) fn lines(&self) -> Vec<String> {
+		self.logs.lock().unwrap().clone()
+	}
+
 	pub(crate) fn contains(&self, text: &str) -> bool {
 		self.logs.lock().unwrap().iter().any(|message| message.contains(text))
 	}
