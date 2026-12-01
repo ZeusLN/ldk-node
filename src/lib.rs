@@ -156,6 +156,7 @@ use lightning::ln::msgs::SocketAddress;
 use lightning::routing::gossip::NodeAlias;
 use lightning::util::persist::KVStoreSync;
 use lightning_background_processor::process_events_async;
+use lightning_types::features::InitFeatures;
 use liquidity::{LSPS1Liquidity, LSPS7Liquidity, LiquiditySource};
 use logger::{log_debug, log_error, log_info, log_trace, LdkLogger, Logger};
 use payment::asynchronous::om_mailbox::OnionMessageMailbox;
@@ -1137,9 +1138,19 @@ impl Node {
 		// Check funds availability after connection (includes anchor reserve and funding fee
 		// calculation). Once the channel is negotiated, the funding transaction is built at our
 		// `ChannelFunding` estimate.
+		let init_features = self
+			.peer_manager
+			.peer_by_node_id(&node_id)
+			.ok_or(Error::ConnectionFailed)?
+			.init_features;
 		let funding_fee_rate =
 			self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
-		self.check_sufficient_onchain_funds(channel_amount_sats, &node_id, Some(funding_fee_rate))?;
+		self.wallet.check_funds_for_new_channel(
+			channel_amount_sats,
+			total_anchor_channels_reserve_sats(&self.channel_manager, &self.config),
+			new_channel_anchor_reserve_sats(&self.config, &init_features, &node_id),
+			funding_fee_rate,
+		)?;
 
 		let mut user_config = default_user_config(&self.config);
 		user_config.channel_handshake_config.announce_for_forwarding = announce_for_forwarding;
@@ -1180,83 +1191,37 @@ impl Node {
 		}
 	}
 
-	fn check_sufficient_onchain_funds(
-		&self, amount_sats: u64, peer_node_id: &PublicKey,
-		new_channel_with_funding_fee_rate: Option<bitcoin::FeeRate>,
+	/// Checks that a splice-in of `splice_amount_sats` at `funding_feerate_per_kw`, spending the
+	/// `input_count` inputs coin selection picked, worth `inputs_sats`, leaves the anchor reserve
+	/// of our confirmed funds, the only ones a splice spends. Fails with
+	/// [`Error::InsufficientFunds`] otherwise.
+	///
+	/// The fee for our contribution is paid from the same on-chain funds as the amount, and coin
+	/// selection doesn't keep the anchor reserve aside. As LDK negotiates the splice at exactly
+	/// this feerate, what it takes from our wallet is known before we start it.
+	fn check_funds_for_splice_in(
+		&self, inputs_sats: u64, input_count: usize, splice_amount_sats: u64,
+		funding_feerate_per_kw: u32,
 	) -> Result<(), Error> {
-		let action_str = if new_channel_with_funding_fee_rate.is_some() {
-			"create channel"
-		} else {
-			"splice-in"
-		};
+		let required_funds_sats = splice_in_wallet_spend_sats(
+			inputs_sats,
+			input_count,
+			splice_amount_sats,
+			funding_feerate_per_kw,
+		);
 		let cur_anchor_reserve_sats =
 			total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
-		let spendable_amount_sats = if new_channel_with_funding_fee_rate.is_some() {
-			self.wallet.get_spendable_amount_sats(cur_anchor_reserve_sats).unwrap_or(0)
-		} else {
-			// A splice-in only spends confirmed outputs, so check against those, as we do again
-			// once its fee is known.
-			self.wallet.get_confirmed_amount_sats().saturating_sub(cur_anchor_reserve_sats)
-		};
-
-		if spendable_amount_sats < amount_sats {
+		let available_funds_sats =
+			self.wallet.get_confirmed_amount_sats().saturating_sub(cur_anchor_reserve_sats);
+		if required_funds_sats > available_funds_sats {
 			log_error!(
 				self.logger,
-				"Unable to {} due to insufficient funds. Available: {}sats, Required: {}sats",
-				action_str,
-				spendable_amount_sats,
-				amount_sats
+				"Unable to splice-in due to insufficient funds. Available: {}sats, Required: {}sats (including fees)",
+				available_funds_sats,
+				required_funds_sats,
 			);
 			return Err(Error::InsufficientFunds);
 		}
-
-		if let Some(fee_rate) = new_channel_with_funding_fee_rate {
-			// Fail if we have less than the channel value + anchor reserve available (if
-			// applicable).
-			let init_features = self
-				.peer_manager
-				.peer_by_node_id(peer_node_id)
-				.ok_or(Error::ConnectionFailed)?
-				.init_features;
-			let new_channel_reserve_sats =
-				self.config.anchor_channels_config.as_ref().map_or(0, |c| {
-					if init_features.supports_anchors_zero_fee_htlc_tx()
-						&& !c.trusted_peers_no_reserve.contains(peer_node_id)
-					{
-						c.per_channel_reserve_sats
-					} else {
-						0
-					}
-				});
-			let required_funds_sats = amount_sats + new_channel_reserve_sats;
-
-			if spendable_amount_sats < required_funds_sats {
-				log_error!(self.logger,
-					"Unable to create channel due to insufficient funds. Available: {}sats, Required: {}sats",
-					spendable_amount_sats, required_funds_sats
-				);
-				return Err(Error::InsufficientFunds);
-			}
-
-			// The funding transaction's fee is paid from the same on-chain funds, so we can't
-			// fund more than we would when opening the channel with all of them.
-			let total_anchor_reserve_sats =
-				cur_anchor_reserve_sats.saturating_add(new_channel_reserve_sats);
-			let max_amount =
-				self.wallet.get_max_funding_amount(total_anchor_reserve_sats, fee_rate, None)?;
-			if amount_sats > max_amount {
-				log_error!(
-					self.logger,
-					"Unable to create channel due to insufficient funds. Requested: {}sats, Maximum: {}sats (fee rate: {} sat/kw, anchor reserve: {}sats)",
-					amount_sats,
-					max_amount,
-					fee_rate.to_sat_per_kwu(),
-					total_anchor_reserve_sats,
-				);
-				return Err(Error::InsufficientFunds);
-			}
-		}
-
 		Ok(())
 	}
 
@@ -1560,8 +1525,6 @@ impl Node {
 		if let Some(channel_details) =
 			open_channels.iter().find(|c| c.user_channel_id == user_channel_id.0)
 		{
-			self.check_sufficient_onchain_funds(splice_amount_sats, &counterparty_node_id, None)?;
-
 			const EMPTY_SCRIPT_SIG_WEIGHT: u64 =
 				1 /* empty script_sig */ * bitcoin::constants::WITNESS_SCALE_FACTOR as u64;
 
@@ -1609,28 +1572,12 @@ impl Node {
 					},
 				})?;
 
-			// The fee for our contribution is paid from the same on-chain funds as the amount, and
-			// coin selection doesn't keep the anchor reserve aside. As LDK negotiates the splice at
-			// exactly this feerate, what it takes from our wallet is known now.
-			let required_funds_sats = splice_in_wallet_spend_sats(
+			self.check_funds_for_splice_in(
 				inputs_sats,
 				inputs.len(),
 				splice_amount_sats,
 				funding_feerate_per_kw,
-			);
-			let cur_anchor_reserve_sats =
-				total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
-			let available_funds_sats =
-				self.wallet.get_confirmed_amount_sats().saturating_sub(cur_anchor_reserve_sats);
-			if required_funds_sats > available_funds_sats {
-				log_error!(
-					self.logger,
-					"Unable to splice-in due to insufficient funds. Available: {}sats, Required: {}sats (including fees)",
-					available_funds_sats,
-					required_funds_sats,
-				);
-				return Err(Error::InsufficientFunds);
-			}
+			)?;
 
 			// insert channel's funding utxo into the wallet so we can later calculate fees
 			// correctly when viewing this splice-in.
@@ -2470,6 +2417,22 @@ impl_writeable_tlv_based!(NodeMetrics, {
 	(8, latest_node_announcement_broadcast_timestamp, option),
 	(10, latest_channel_monitor_archival_height, option),
 });
+
+/// Returns the anchor reserve we retain for a new channel with `peer_node_id`, which supports the
+/// features in `init_features`.
+pub(crate) fn new_channel_anchor_reserve_sats(
+	config: &Config, init_features: &InitFeatures, peer_node_id: &PublicKey,
+) -> u64 {
+	config.anchor_channels_config.as_ref().map_or(0, |c| {
+		if init_features.supports_anchors_zero_fee_htlc_tx()
+			&& !c.trusted_peers_no_reserve.contains(peer_node_id)
+		{
+			c.per_channel_reserve_sats
+		} else {
+			0
+		}
+	})
+}
 
 pub(crate) fn total_anchor_channels_reserve_sats(
 	channel_manager: &ChannelManager, config: &Config,

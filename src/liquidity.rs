@@ -51,7 +51,7 @@ use crate::runtime::Runtime;
 use crate::types::{
 	Broadcaster, ChannelManager, DynStore, KeysManager, LiquidityManager, PeerManager, Wallet,
 };
-use crate::{total_anchor_channels_reserve_sats, Config, Error};
+use crate::{new_channel_anchor_reserve_sats, total_anchor_channels_reserve_sats, Config, Error};
 
 const LIQUIDITY_REQUEST_TIMEOUT_SECS: u64 = 5;
 
@@ -802,58 +802,25 @@ where
 					* service_config.channel_over_provisioning_ppm as u64)
 					/ 1_000_000;
 				let channel_amount_sats = (amt_to_forward_msat + over_provisioning_msat) / 1000;
-				let cur_anchor_reserve_sats =
-					total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
-				let spendable_amount_sats =
-					self.wallet.get_spendable_amount_sats(cur_anchor_reserve_sats).unwrap_or(0);
-				let additional_reserve_required =
-					self.config.anchor_channels_config.as_ref().map_or(0, |c| {
-						if init_features.supports_anchors_zero_fee_htlc_tx()
-							&& !c.trusted_peers_no_reserve.contains(&their_network_key)
-						{
-							c.per_channel_reserve_sats
-						} else {
-							0
-						}
-					});
-				let required_funds_sats = channel_amount_sats + additional_reserve_required;
-				if spendable_amount_sats < required_funds_sats {
-					log_error!(self.logger,
-						"Unable to create channel due to insufficient funds. Available: {}sats, Required: {}sats",
-						spendable_amount_sats, required_funds_sats
-					);
+				let funding_fee_rate =
+					self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
+				if self
+					.wallet
+					.check_funds_for_new_channel(
+						channel_amount_sats,
+						total_anchor_channels_reserve_sats(&self.channel_manager, &self.config),
+						new_channel_anchor_reserve_sats(
+							&self.config,
+							&init_features,
+							&their_network_key,
+						),
+						funding_fee_rate,
+					)
+					.is_err()
+				{
 					// TODO: We just silently fail here. Eventually we will need to remember
 					// the pending requests and regularly retry opening the channel until we
 					// succeed.
-					return;
-				}
-
-				// The funding transaction's fee is paid from the same on-chain funds, so we can't
-				// fund more than we would when opening a channel with all of them.
-				let total_anchor_reserve_sats =
-					cur_anchor_reserve_sats.saturating_add(additional_reserve_required);
-				let funding_fee_rate =
-					self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
-				let max_amount = match self.wallet.get_max_funding_amount(
-					total_anchor_reserve_sats,
-					funding_fee_rate,
-					None,
-				) {
-					Ok(max_amount) => max_amount,
-					Err(e) => {
-						log_error!(
-							self.logger,
-							"Unable to create channel as the maximum funding amount couldn't be determined: {:?}",
-							e,
-						);
-						return;
-					},
-				};
-				if channel_amount_sats > max_amount {
-					log_error!(self.logger,
-						"Unable to create channel due to insufficient funds. Requested: {}sats, Maximum: {}sats (fee rate: {} sat/kw, anchor reserve: {}sats)",
-						channel_amount_sats, max_amount, funding_fee_rate.to_sat_per_kwu(), total_anchor_reserve_sats,
-					);
 					return;
 				}
 

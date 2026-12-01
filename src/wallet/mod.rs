@@ -400,6 +400,44 @@ impl Wallet {
 		Ok(max_amount)
 	}
 
+	/// Checks that we can fund a new channel of `amount_sats` at `fee_rate` while retaining the
+	/// anchor reserve of our existing channels, `cur_anchor_reserve_sats`, and of the new one,
+	/// `new_channel_reserve_sats`. Fails with [`Error::InsufficientFunds`] otherwise.
+	pub(crate) fn check_funds_for_new_channel(
+		&self, amount_sats: u64, cur_anchor_reserve_sats: u64, new_channel_reserve_sats: u64,
+		fee_rate: FeeRate,
+	) -> Result<(), Error> {
+		let spendable_amount_sats =
+			self.get_spendable_amount_sats(cur_anchor_reserve_sats).unwrap_or(0);
+		let required_funds_sats = amount_sats.saturating_add(new_channel_reserve_sats);
+		if spendable_amount_sats < required_funds_sats {
+			log_error!(self.logger,
+				"Unable to create channel due to insufficient funds. Available: {}sats, Required: {}sats",
+				spendable_amount_sats, required_funds_sats
+			);
+			return Err(Error::InsufficientFunds);
+		}
+
+		// The funding transaction's fee is paid from the same on-chain funds, so we can't fund more
+		// than we would when opening the channel with all of them.
+		let total_anchor_reserve_sats =
+			cur_anchor_reserve_sats.saturating_add(new_channel_reserve_sats);
+		let max_amount = self.get_max_funding_amount(total_anchor_reserve_sats, fee_rate, None)?;
+		if amount_sats > max_amount {
+			log_error!(
+				self.logger,
+				"Unable to create channel due to insufficient funds. Requested: {}sats, Maximum: {}sats (fee rate: {} sat/kw, anchor reserve: {}sats)",
+				amount_sats,
+				max_amount,
+				fee_rate.to_sat_per_kwu(),
+				total_anchor_reserve_sats,
+			);
+			return Err(Error::InsufficientFunds);
+		}
+
+		Ok(())
+	}
+
 	pub(crate) fn get_new_address(&self) -> Result<bitcoin::Address, Error> {
 		let mut locked_wallet = self.inner.lock().unwrap();
 		let mut locked_persister = self.persister.lock().unwrap();
