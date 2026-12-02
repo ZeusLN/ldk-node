@@ -56,8 +56,8 @@ fn build_token(secret_key: &SecretKey, secp_ctx: &Secp256k1<SignOnly>, now: u64)
 /// Proves knowledge of a private key to the VSS server, with a newly signed header on every
 /// request.
 ///
-/// Any headers given in `default_headers` are sent as well, except `Authorization`, which this
-/// provider sets.
+/// Any headers given in `default_headers` are sent as well, except `Authorization` in any
+/// spelling, which this provider sets.
 pub struct SigsAuthProvider {
 	key: SecretKey,
 	secp_ctx: Secp256k1<SignOnly>,
@@ -84,6 +84,9 @@ impl VssHeaderProvider for SigsAuthProvider {
 		&self, _request: &[u8],
 	) -> Result<HashMap<String, String>, VssHeaderProviderError> {
 		let mut headers = self.default_headers.clone();
+		// Header names are case-insensitive and vss-client keeps whichever spelling it inserts
+		// last, so drop every spelling of a caller's Authorization, not only this one
+		headers.retain(|name, _| !name.eq_ignore_ascii_case("Authorization"));
 		headers.insert(
 			"Authorization".to_owned(),
 			build_token(&self.key, &self.secp_ctx, (self.now)()),
@@ -177,7 +180,8 @@ mod tests {
 	async fn signs_a_new_header_for_every_request() {
 		let mut defaults = HashMap::new();
 		defaults.insert("X-Client".to_owned(), "zeus".to_owned());
-		defaults.insert("Authorization".to_owned(), "stale".to_owned());
+		defaults.insert("authorization".to_owned(), "stale".to_owned());
+		defaults.insert("AUTHORIZATION".to_owned(), "stale".to_owned());
 		let provider = SigsAuthProvider::with_clock(zeus_key(), defaults, test_clock);
 
 		let first = provider.get_headers(&[]).await.unwrap();
@@ -188,5 +192,10 @@ mod tests {
 		assert!(server_accepts(&second["Authorization"]));
 		assert_eq!(first["X-Client"], "zeus");
 		assert_eq!(second["X-Client"], "zeus");
+		// The caller's Authorization, in any spelling, is not sent alongside the signed one
+		for headers in [&first, &second] {
+			assert_eq!(headers.len(), 2);
+			assert!(!headers.values().any(|v| v == "stale"));
+		}
 	}
 }
