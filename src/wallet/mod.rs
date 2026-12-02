@@ -48,7 +48,10 @@ use lightning_invoice::RawBolt11Invoice;
 use persist::KVStoreWalletPersister;
 
 use crate::config::Config;
-use crate::fee_estimator::{ConfirmationTarget, FeeEstimator, OnchainFeeEstimator};
+use crate::fee_estimator::{
+	ConfirmationTarget, FeeEstimator, OnchainFeeEstimator, P2WPKH_INPUT_WEIGHT,
+	P2WPKH_OUTPUT_WEIGHT,
+};
 use crate::logger::{log_debug, log_error, log_info, log_trace, LdkLogger, Logger};
 use crate::payment::store::ConfirmationStatus;
 use crate::payment::{PaymentDetails, PaymentDirection, PaymentStatus};
@@ -1387,21 +1390,15 @@ impl ChangeDestinationSource for WalletKeysManager {
 	}
 }
 
-/// The weight of an input spending one of our P2WPKH outputs: outpoint, sequence and an empty
-/// script_sig, plus a witness of the item count, a signature and a public key.
-const P2WPKH_INPUT_WEIGHT_WU: u64 =
-	(32 + 4 + 4 + 1) * WITNESS_SCALE_FACTOR as u64 + (1 + 1 + 72 + 1 + 33);
-
-/// Returns the fee for a P2WPKH output at `fee_rate`: value, script length and script.
+/// Returns the fee for a P2WPKH output at `fee_rate`.
 fn p2wpkh_output_fee_sats(fee_rate: FeeRate) -> u64 {
-	const P2WPKH_OUTPUT_WEIGHT_WU: u64 = (8 + 1 + 22) * WITNESS_SCALE_FACTOR as u64;
-	fee_rate.fee_wu(Weight::from_wu(P2WPKH_OUTPUT_WEIGHT_WU)).map_or(0, |fee| fee.to_sat())
+	fee_rate.fee_wu(Weight::from_wu(P2WPKH_OUTPUT_WEIGHT)).map_or(0, |fee| fee.to_sat())
 }
 
 /// Returns whether an output of ours holding `value` is worth more than spending it costs at
 /// `fee_rate`.
 fn is_economical_input(value: Amount, fee_rate: FeeRate) -> bool {
-	fee_rate.fee_wu(Weight::from_wu(P2WPKH_INPUT_WEIGHT_WU)).map_or(false, |cost| value > cost)
+	fee_rate.fee_wu(Weight::from_wu(P2WPKH_INPUT_WEIGHT)).map_or(false, |cost| value > cost)
 }
 
 #[cfg(test)]

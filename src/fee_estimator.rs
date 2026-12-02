@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::RwLock;
 
 use bitcoin::constants::WITNESS_SCALE_FACTOR;
+use bitcoin::transaction::InputWeightPrediction;
 use bitcoin::{FeeRate, TxOut};
 use lightning::chain::chaininterface::{
 	ConfirmationTarget as LdkConfirmationTarget, FeeEstimator as LdkFeeEstimator,
@@ -157,6 +158,19 @@ pub(crate) fn splice_fee_rate_per_kw(fee_rate: FeeRate) -> Option<u32> {
 	u32::try_from(fee_rate.to_sat_per_kwu()).ok().map(|rate| rate.max(FEERATE_FLOOR_SATS_PER_KW))
 }
 
+/// The weight of an input spending one of our P2WPKH outputs with a signature of the largest
+/// standard size: outpoint, sequence, an empty script_sig and the witness.
+pub(crate) const P2WPKH_INPUT_WEIGHT: u64 =
+	(32 + 4 + 4) * WITNESS_SCALE_FACTOR as u64 + InputWeightPrediction::P2WPKH_MAX.weight().to_wu();
+
+/// The weight LDK counts for each P2WPKH input we contribute to a splice: 1 WU less than
+/// [`P2WPKH_INPUT_WEIGHT`], as its default `grind_signatures` feature makes our signature a byte
+/// shorter.
+const LDK_SPLICE_P2WPKH_INPUT_WEIGHT: u64 = P2WPKH_INPUT_WEIGHT - 1;
+
+/// The weight of a P2WPKH output: value, script length and script.
+pub(crate) const P2WPKH_OUTPUT_WEIGHT: u64 = (8 + 1 + 22) * WITNESS_SCALE_FACTOR as u64;
+
 /// The weight of a splice transaction we pay for as its initiator, besides our own inputs and
 /// outputs: its common fields, the input spending the current funding output and the new funding
 /// output.
@@ -202,14 +216,8 @@ pub(crate) fn splice_in_wallet_spend_sats(
 ) -> u64 {
 	// The dust limit LDK applies to our outputs in the splice transaction.
 	const HOLDER_DUST_LIMIT_SATS: u64 = 354;
-	// Outpoint, sequence and an empty script_sig, plus a witness of the item count, a signature and
-	// a public key, each with its length. LDK takes 1 WU off, as for the funding input.
-	const P2WPKH_INPUT_WEIGHT: u64 =
-		(32 + 4 + 4 + 1) * WITNESS_SCALE_FACTOR as u64 + (1 + 1 + 72 + 1 + 33) - 1;
-	// Value, script length and a P2WPKH script.
-	const P2WPKH_OUTPUT_WEIGHT: u64 = (8 + 1 + 22) * WITNESS_SCALE_FACTOR as u64;
 
-	let weight = SPLICE_INITIATOR_WEIGHT + input_count as u64 * P2WPKH_INPUT_WEIGHT;
+	let weight = SPLICE_INITIATOR_WEIGHT + input_count as u64 * LDK_SPLICE_P2WPKH_INPUT_WEIGHT;
 	let remaining_sats = inputs_sats
 		.saturating_sub(splice_amount_sats)
 		.saturating_sub(fee_for_weight(fee_rate_per_kw, weight));
@@ -288,7 +296,8 @@ mod tests {
 
 	use super::{
 		splice_fee_rate_per_kw, splice_in_wallet_spend_sats, splice_out_fee_sats,
-		MIN_SPLICE_FEE_RATE,
+		LDK_SPLICE_P2WPKH_INPUT_WEIGHT, MIN_SPLICE_FEE_RATE, P2WPKH_INPUT_WEIGHT,
+		P2WPKH_OUTPUT_WEIGHT,
 	};
 
 	#[test]
@@ -332,6 +341,13 @@ mod tests {
 		};
 		assert_eq!(p2wsh_output.weight().to_wu(), 172);
 		assert_eq!(splice_out_fee_sats(&p2wsh_output, 2_500), 1_923);
+	}
+
+	#[test]
+	fn p2wpkh_weights() {
+		assert_eq!(P2WPKH_INPUT_WEIGHT, 272);
+		assert_eq!(LDK_SPLICE_P2WPKH_INPUT_WEIGHT, 271);
+		assert_eq!(P2WPKH_OUTPUT_WEIGHT, 124);
 	}
 
 	#[test]
