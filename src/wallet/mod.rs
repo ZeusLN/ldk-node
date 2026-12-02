@@ -879,6 +879,10 @@ impl Wallet {
 			tx_builder.add_recipient(output.script_pubkey.clone(), output.value);
 		}
 
+		// This transaction only picks the inputs, so send its change to a dummy script of the size
+		// of ours. Change to our wallet would reveal and mark used the next change address each
+		// time, refused splices included, eventually past the gap a restore scans.
+		tx_builder.drain_to(ScriptBuf::new_p2wpkh(&WPubkeyHash::all_zeros()));
 		tx_builder.fee_rate(fee_rate);
 		tx_builder.exclude_unconfirmed();
 
