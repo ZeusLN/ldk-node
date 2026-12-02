@@ -5,8 +5,8 @@
   used as the feerate for our contribution to the splice transaction instead of a feerate estimate
   retrieved from the configured chain source. On this release line it is the exact feerate, as
   the splice is never negotiated at a higher one. As a splice can't be fee-bumped, a feerate below
-  253 sat/kW or above 62,500 sat/kW (250 sat/vB) is rejected with `NodeError::InvalidFeeRate`.
-  (#1159)
+  253 sat/kW, the floor applied to our estimates, is raised to it, and one below 250 sat/kW
+  (1 sat/vB) is rejected with `NodeError::InvalidFeeRate`. (#1159)
 
 ## Bug Fixes and Improvements
 - While a splice is pending, `Node::list_balances` now reports each channel's balance from its

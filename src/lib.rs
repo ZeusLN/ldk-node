@@ -133,9 +133,9 @@ use error::Error;
 pub use event::Event;
 use event::{EventHandler, EventQueue};
 use fee_estimator::{
-	get_fallback_rate_for_target, is_valid_splice_fee_rate, splice_in_wallet_spend_sats,
+	get_fallback_rate_for_target, splice_fee_rate_per_kw, splice_in_wallet_spend_sats,
 	splice_out_fee_sats, ConfirmationTarget, FeeEstimator, OnchainFeeEstimator,
-	MAX_SPLICE_FEE_RATE,
+	MIN_SPLICE_FEE_RATE,
 };
 #[cfg(feature = "uniffi")]
 use ffi::*;
@@ -143,7 +143,6 @@ use ffi::{maybe_map_fee_rate_opt, FfiFeeRate};
 use gossip::GossipSource;
 use graph::NetworkGraph;
 use io::utils::write_node_metrics;
-use lightning::chain::chaininterface::FEERATE_FLOOR_SATS_PER_KW;
 use lightning::chain::BestBlock;
 use lightning::events::bump_transaction::{Input, Wallet as LdkWallet};
 use lightning::impl_writeable_tlv_based;
@@ -1441,29 +1440,24 @@ impl Node {
 		)
 	}
 
-	/// Returns the feerate, in sat/kW, for a splice we initiate: `min_fee_rate` if set, otherwise
-	/// our [`ConfirmationTarget::ChannelFunding`] estimate.
+	/// Returns the feerate, in sat/kW, for a splice we initiate: `min_fee_rate` if set, raised to
+	/// the 253 sat/kW floor if below it, otherwise our [`ConfirmationTarget::ChannelFunding`]
+	/// estimate.
 	///
-	/// Returns [`Error::InvalidFeeRate`] if `min_fee_rate` is below 253 sat/kW or above
-	/// [`MAX_SPLICE_FEE_RATE`].
+	/// Returns [`Error::InvalidFeeRate`] if `min_fee_rate` is below 1 sat/vB (250 sat/kW).
 	fn resolve_splice_fee_rate(&self, min_fee_rate: Option<FfiFeeRate>) -> Result<u32, Error> {
-		let fee_rate = match maybe_map_fee_rate_opt(min_fee_rate) {
-			Some(fee_rate) => {
-				if !is_valid_splice_fee_rate(fee_rate) {
-					log_error!(
-						self.logger,
-						"Failed to splice channel: fee rate of {} sat/kwu is outside {}..={} sat/kwu",
-						fee_rate.to_sat_per_kwu(),
-						FEERATE_FLOOR_SATS_PER_KW,
-						MAX_SPLICE_FEE_RATE.to_sat_per_kwu()
-					);
-					return Err(Error::InvalidFeeRate);
-				}
-				fee_rate
-			},
-			None => self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding),
-		};
-		// Only an estimate can exceed `u32`: a requested feerate is at most `MAX_SPLICE_FEE_RATE`.
+		if let Some(fee_rate) = maybe_map_fee_rate_opt(min_fee_rate) {
+			return splice_fee_rate_per_kw(fee_rate).ok_or_else(|| {
+				log_error!(
+					self.logger,
+					"Failed to splice channel: fee rate of {} sat/kwu is below {} sat/kwu or out of range",
+					fee_rate.to_sat_per_kwu(),
+					MIN_SPLICE_FEE_RATE.to_sat_per_kwu(),
+				);
+				Error::InvalidFeeRate
+			});
+		}
+		let fee_rate = self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
 		Ok(fee_rate.to_sat_per_kwu().try_into().unwrap_or_else(|_| {
 			let fallback_rate = get_fallback_rate_for_target(ConfirmationTarget::ChannelFunding);
 			log_error!(
@@ -1486,8 +1480,9 @@ impl Node {
 	/// If `min_fee_rate` is set, it will be used as the feerate for our contribution to the splice
 	/// transaction instead of a feerate estimate retrieved from the configured chain source.
 	/// Despite the name, it is the exact feerate: the splice is never negotiated at a higher one.
-	/// As a splice can't be fee-bumped, returns [`Error::InvalidFeeRate`] if it is below
-	/// 253 sat/kW, the floor applied to our estimates, or above 62,500 sat/kW (250 sat/vB).
+	/// As a splice can't be fee-bumped, a feerate below 253 sat/kW, the floor applied to our
+	/// estimates, is raised to it, and one below 250 sat/kW (1 sat/vB) returns
+	/// [`Error::InvalidFeeRate`].
 	///
 	/// The fee for our contribution is paid from the same on-chain funds as `splice_amount_sats`.
 	/// Together, they must fit within our confirmed on-chain funds beyond the anchor reserve, or
@@ -1623,8 +1618,9 @@ impl Node {
 	/// If `min_fee_rate` is set, it will be used as the feerate for our contribution to the splice
 	/// transaction instead of a feerate estimate retrieved from the configured chain source.
 	/// Despite the name, it is the exact feerate: the splice is never negotiated at a higher one.
-	/// As a splice can't be fee-bumped, returns [`Error::InvalidFeeRate`] if it is below
-	/// 253 sat/kW, the floor applied to our estimates, or above 62,500 sat/kW (250 sat/vB).
+	/// As a splice can't be fee-bumped, a feerate below 253 sat/kW, the floor applied to our
+	/// estimates, is raised to it, and one below 250 sat/kW (1 sat/vB) returns
+	/// [`Error::InvalidFeeRate`].
 	///
 	/// # Experimental API
 	///
