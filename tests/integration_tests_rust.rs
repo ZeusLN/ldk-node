@@ -280,19 +280,36 @@ async fn open_channel_fee_check_leaves_out_unconfirmed_deposits() {
 	assert_eq!(balances.spendable_onchain_balance_sats, premine_amount_sat);
 
 	// The amount and the anchor reserve fit in our spendable balance, leaving nothing for the
-	// funding fee. Only the deposit could pay it, which the funding transaction wouldn't spend.
+	// funding fee. Only the deposit could pay it, which the funding transaction doesn't spend.
 	let anchor_reserve_sat = 25_000;
 	let address_b = node_b.listening_addresses().unwrap().first().unwrap().clone();
 	assert_eq!(
 		Err(NodeError::InsufficientFunds),
 		node_a.open_channel(
 			node_b.node_id(),
-			address_b,
+			address_b.clone(),
 			premine_amount_sat - anchor_reserve_sat,
 			None,
 			None
 		)
 	);
+
+	// With room for the fee, the channel opens, and its funding transaction leaves the deposit
+	// alone, as the check assumed.
+	node_a
+		.open_channel(
+			node_b.node_id(),
+			address_b,
+			premine_amount_sat - anchor_reserve_sat - 1_000,
+			None,
+			None,
+		)
+		.unwrap();
+	let funding_txo = expect_channel_pending_event!(node_a, node_b.node_id());
+	expect_channel_pending_event!(node_b, node_a.node_id());
+	wait_for_tx(&electrsd.client, funding_txo.txid).await;
+	let funding_tx = electrsd.client.transaction_get(&funding_txo.txid).unwrap();
+	assert!(funding_tx.input.iter().all(|input| input.previous_output.txid != deposit_txid));
 
 	node_a.stop().unwrap();
 	node_b.stop().unwrap();
@@ -338,6 +355,93 @@ async fn open_channel_fund_max_retains_anchor_reserve() {
 		balances.total_onchain_balance_sats,
 		anchor_reserve_sat,
 	);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn open_channel_fund_max_retains_small_anchor_reserve() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::Esplora(&electrsd);
+	// Node A retains a reserve too small for an output of its own. Node B needs funds of its own
+	// to retain its default one.
+	let small_reserve_sat = 500;
+	let mut config_a = random_config(true);
+	config_a.node_config.anchor_channels_config.as_mut().unwrap().per_channel_reserve_sats =
+		small_reserve_sat;
+	let node_a = setup_node(&chain_source, config_a);
+	let node_b = setup_node(&chain_source, random_config(true));
+
+	let premine_amount_sat = 1_000_000;
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![
+			node_a.onchain_payment().new_address().unwrap(),
+			node_b.onchain_payment().new_address().unwrap(),
+		],
+		Amount::from_sat(premine_amount_sat),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	let address_b = node_b.listening_addresses().unwrap().first().unwrap().clone();
+	node_a.open_channel_fund_max(node_b.node_id(), address_b, None, None, None).unwrap();
+	let funding_txo = expect_channel_pending_event!(node_a, node_b.node_id());
+	expect_channel_pending_event!(node_b, node_a.node_id());
+	wait_for_tx(&electrsd.client, funding_txo.txid).await;
+
+	// The change left for the reserve paid for its own output instead of eating into it.
+	node_a.sync_wallets().unwrap();
+	let balances = node_a.list_balances();
+	assert!(
+		balances.total_onchain_balance_sats >= small_reserve_sat,
+		"funding with all funds left {}sats on-chain, less than the {}sats anchor reserve",
+		balances.total_onchain_balance_sats,
+		small_reserve_sat,
+	);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn open_channel_fund_max_from_utxos_too_small_for_the_reserve() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::Esplora(&electrsd);
+	let (node_a, node_b) = setup_two_nodes(&chain_source, false, true, false);
+
+	// Node A's only output barely covers the 25,000 sat reserve of a new anchor channel.
+	let utxo_sat = 25_500;
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![node_a.onchain_payment().new_address().unwrap()],
+		Amount::from_sat(utxo_sat),
+	)
+	.await;
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![node_b.onchain_payment().new_address().unwrap()],
+		Amount::from_sat(1_000_000),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	let utxo = node_a.onchain_payment().list_utxos().unwrap().into_iter().next().unwrap();
+	let outpoint = OutPoint { txid: Txid::from_str(&utxo.txid).unwrap(), vout: utxo.vout };
+
+	// What's left after the reserve is too little to fund a channel with.
+	let address_b = node_b.listening_addresses().unwrap().first().unwrap().clone();
+	assert_eq!(
+		Err(NodeError::InsufficientFunds),
+		node_a.open_channel_fund_max(node_b.node_id(), address_b, None, None, Some(vec![outpoint]))
+	);
+	assert!(node_a.list_channels().is_empty());
 
 	node_a.stop().unwrap();
 	node_b.stop().unwrap();
