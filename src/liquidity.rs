@@ -51,6 +51,7 @@ use crate::runtime::Runtime;
 use crate::types::{
 	Broadcaster, ChannelManager, DynStore, KeysManager, LiquidityManager, PeerManager, Wallet,
 };
+use crate::wallet::PendingFunding;
 use crate::{
 	new_channel_anchor_reserve_sats, total_anchor_channels_reserve_sats, Config, Error,
 	FundingAmount,
@@ -846,7 +847,10 @@ where
 				config.channel_config.forwarding_fee_proportional_millionths = 0;
 
 				// The funding transaction is built at the fee rate the funds were checked at.
-				self.wallet.set_funding_fee_rate(user_channel_id, funding_fee_rate);
+				self.wallet.set_pending_funding(
+					user_channel_id,
+					PendingFunding { fee_rate: funding_fee_rate, utxos: None },
+				);
 
 				match self.channel_manager.create_channel(
 					their_network_key,
@@ -858,7 +862,7 @@ where
 				) {
 					Ok(_) => {},
 					Err(e) => {
-						self.wallet.remove_funding_fee_rate(user_channel_id);
+						self.wallet.remove_pending_funding(user_channel_id);
 						// TODO: We just silently fail here. Eventually we will need to remember
 						// the pending requests and regularly retry opening the channel until we
 						// succeed.

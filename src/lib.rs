@@ -108,7 +108,6 @@ mod tx_broadcaster;
 mod types;
 mod wallet;
 
-use std::collections::HashMap;
 use std::default::Default;
 use std::net::ToSocketAddrs;
 use std::sync::{Arc, Mutex, RwLock};
@@ -175,6 +174,7 @@ use types::{
 pub use types::{
 	ChannelDetails, CustomTlvRecord, DynStore, PeerDetails, SyncAndAsyncKVStore, UserChannelId,
 };
+use wallet::PendingFunding;
 pub use {
 	bip39, bitcoin, lightning, lightning_invoice, lightning_liquidity, lightning_types, tokio,
 	vss_client,
@@ -220,8 +220,6 @@ pub struct Node {
 	node_metrics: Arc<RwLock<NodeMetrics>>,
 	om_mailbox: Option<Arc<OnionMessageMailbox>>,
 	async_payments_role: Option<AsyncPaymentsRole>,
-	pending_funding_utxos: Arc<Mutex<HashMap<u128, Vec<OutPoint>>>>,
-	pending_fund_max: Arc<Mutex<std::collections::HashSet<u128>>>,
 }
 
 impl Node {
@@ -574,8 +572,6 @@ impl Node {
 			Arc::clone(&self.runtime),
 			Arc::clone(&self.logger),
 			Arc::clone(&self.config),
-			Arc::clone(&self.pending_funding_utxos),
-			Arc::clone(&self.pending_fund_max),
 		));
 
 		// Setup background processing
@@ -1183,11 +1179,10 @@ impl Node {
 		let push_msat = push_to_counterparty_msat.unwrap_or(0);
 		let user_channel_id: u128 = rand::rng().random();
 
-		// Recorded before the channel is created, so they're in place for its funding transaction.
-		if let Some(utxos) = utxos {
-			self.pending_funding_utxos.lock().unwrap().insert(user_channel_id, utxos);
-		}
-		self.wallet.set_funding_fee_rate(user_channel_id, funding_fee_rate);
+		self.wallet.set_pending_funding(
+			user_channel_id,
+			PendingFunding { fee_rate: funding_fee_rate, utxos },
+		);
 
 		match self.channel_manager.create_channel(
 			peer_info.node_id,
@@ -1208,8 +1203,7 @@ impl Node {
 			},
 			Err(e) => {
 				log_error!(self.logger, "Failed to initiate channel creation: {:?}", e);
-				self.pending_funding_utxos.lock().unwrap().remove(&user_channel_id);
-				self.wallet.remove_funding_fee_rate(user_channel_id);
+				self.wallet.remove_pending_funding(user_channel_id);
 				Err(Error::ChannelCreationFailed { message: format!("{:?}", e) })
 			},
 		}
@@ -1405,7 +1399,7 @@ impl Node {
 		&self, node_id: PublicKey, address: SocketAddress, push_to_counterparty_msat: Option<u64>,
 		channel_config: Option<ChannelConfig>, utxos: Option<Vec<OutPoint>>,
 	) -> Result<UserChannelId, Error> {
-		let user_channel_id = self.open_channel_inner(
+		self.open_channel_inner(
 			node_id,
 			address,
 			FundingAmount::Max,
@@ -1413,9 +1407,7 @@ impl Node {
 			channel_config,
 			false,
 			utxos,
-		)?;
-		self.pending_fund_max.lock().unwrap().insert(user_channel_id.0);
-		Ok(user_channel_id)
+		)
 	}
 
 	/// Connect to a node and open a new announced channel, funding it with the maximum
@@ -1434,7 +1426,7 @@ impl Node {
 			});
 		}
 
-		let user_channel_id = self.open_channel_inner(
+		self.open_channel_inner(
 			node_id,
 			address,
 			FundingAmount::Max,
@@ -1442,9 +1434,7 @@ impl Node {
 			channel_config,
 			true,
 			utxos,
-		)?;
-		self.pending_fund_max.lock().unwrap().insert(user_channel_id.0);
-		Ok(user_channel_id)
+		)
 	}
 
 	/// Returns the feerate, in sat/kW, for a splice we initiate: `min_fee_rate` if set, otherwise

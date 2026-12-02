@@ -73,9 +73,17 @@ pub(crate) struct Wallet {
 	payment_store: Arc<PaymentStore>,
 	config: Arc<Config>,
 	logger: Arc<Logger>,
-	// The fee rate each pending channel open was checked at, by `user_channel_id`, which its
-	// funding transaction is built at.
-	funding_fee_rates: Mutex<HashMap<u128, FeeRate>>,
+	// What the funding transaction of each pending channel open is built with, by
+	// `user_channel_id`.
+	pending_fundings: Mutex<HashMap<u128, PendingFunding>>,
+}
+
+/// What the funding transaction of a channel we're opening is built with.
+pub(crate) struct PendingFunding {
+	/// The fee rate the funds for the open were checked at.
+	pub(crate) fee_rate: FeeRate,
+	/// The UTXOs to fund the channel from, if given.
+	pub(crate) utxos: Option<Vec<OutPoint>>,
 }
 
 impl Wallet {
@@ -87,7 +95,7 @@ impl Wallet {
 	) -> Self {
 		let inner = Mutex::new(wallet);
 		let persister = Mutex::new(wallet_persister);
-		let funding_fee_rates = Mutex::new(HashMap::new());
+		let pending_fundings = Mutex::new(HashMap::new());
 		Self {
 			inner,
 			persister,
@@ -96,7 +104,7 @@ impl Wallet {
 			payment_store,
 			config,
 			logger,
-			funding_fee_rates,
+			pending_fundings,
 		}
 	}
 
@@ -254,27 +262,31 @@ impl Wallet {
 		Ok(())
 	}
 
-	/// Sets the fee rate the funding transaction of the channel with `user_channel_id` is built at,
-	/// the one its open was checked at.
-	pub(crate) fn set_funding_fee_rate(&self, user_channel_id: u128, fee_rate: FeeRate) {
-		self.funding_fee_rates.lock().unwrap().insert(user_channel_id, fee_rate);
+	/// Sets what the funding transaction of the channel with `user_channel_id` is built with. Set
+	/// before the channel is created, so it's in place for its funding transaction.
+	pub(crate) fn set_pending_funding(&self, user_channel_id: u128, funding: PendingFunding) {
+		self.pending_fundings.lock().unwrap().insert(user_channel_id, funding);
 	}
 
-	pub(crate) fn remove_funding_fee_rate(&self, user_channel_id: u128) {
-		self.funding_fee_rates.lock().unwrap().remove(&user_channel_id);
+	/// Drops what was set for the funding transaction of the channel with `user_channel_id`, for a
+	/// channel that won't be funded.
+	pub(crate) fn remove_pending_funding(&self, user_channel_id: u128) {
+		self.pending_fundings.lock().unwrap().remove(&user_channel_id);
 	}
 
-	/// Builds the funding transaction of the channel with `user_channel_id` at the fee rate set
-	/// for it, or else at our [`ConfirmationTarget::ChannelFunding`] estimate.
+	/// Builds the funding transaction of the channel with `user_channel_id` with what was set for
+	/// it, or else from any of our funds at our [`ConfirmationTarget::ChannelFunding`] estimate.
 	#[allow(deprecated)]
 	pub(crate) fn create_funding_transaction(
 		&self, output_script: ScriptBuf, amount: Amount, user_channel_id: u128, locktime: LockTime,
-		utxos: Option<Vec<OutPoint>>,
 	) -> Result<Transaction, Error> {
-		let fee_rate =
-			self.funding_fee_rates.lock().unwrap().remove(&user_channel_id).unwrap_or_else(|| {
-				self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding)
-			});
+		let (fee_rate, utxos) = match self.pending_fundings.lock().unwrap().remove(&user_channel_id)
+		{
+			Some(PendingFunding { fee_rate, utxos }) => (fee_rate, utxos),
+			None => {
+				(self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding), None)
+			},
+		};
 
 		let mut locked_wallet = self.inner.lock().unwrap();
 		let mut tx_builder = locked_wallet.build_tx();
