@@ -232,19 +232,22 @@ impl LightningBalance {
 				// When confirmed_balance_candidate_index is 0, no specific alternative
 				// funding has been confirmed yet, so use the last candidate (most current
 				// splice/RBF attempt), matching LDK's claimable_amount_satoshis behavior.
+				// LDK reports 0 if there are no candidates, rather than panicking.
 				let balance = if confirmed_balance_candidate_index != 0 {
-					&balance_candidates[confirmed_balance_candidate_index]
+					balance_candidates.get(confirmed_balance_candidate_index)
 				} else {
-					balance_candidates
-						.last()
-						.expect("balance_candidates always contains at least the current funding")
+					balance_candidates.last()
 				};
+				let (amount_satoshis, transaction_fee_satoshis) = balance
+					.map_or((0, 0), |balance| {
+						(balance.amount_satoshis, balance.transaction_fee_satoshis)
+					});
 
 				Self::ClaimableOnChannelClose {
 					channel_id,
 					counterparty_node_id,
-					amount_satoshis: balance.amount_satoshis,
-					transaction_fee_satoshis: balance.transaction_fee_satoshis,
+					amount_satoshis,
+					transaction_fee_satoshis,
 					outbound_payment_htlc_rounded_msat,
 					outbound_forwarded_htlc_rounded_msat,
 					inbound_claiming_htlc_rounded_msat,
