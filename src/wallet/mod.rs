@@ -368,10 +368,15 @@ impl Wallet {
 		}
 
 		// A reserve too small for an output of its own is kept back from the funding amount.
+		//
+		// A larger one gets an output here, while a funding transaction for this amount leaves it
+		// as change. BDK rounds up the fee for the change or drain output separately from the rest,
+		// and the two transactions split the outputs differently between those parts, so the
+		// change can come out 1 sat short of the reserve. Keep that sat back too.
 		const DUST_LIMIT_SATS: u64 = 546;
 		let (anchor_address, reserve_kept_back_sats) = if cur_anchor_reserve_sats > DUST_LIMIT_SATS
 		{
-			(Some(locked_wallet.peek_address(KeychainKind::Internal, 0)), 0)
+			(Some(locked_wallet.peek_address(KeychainKind::Internal, 0)), 1)
 		} else {
 			(None, cur_anchor_reserve_sats)
 		};
