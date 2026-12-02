@@ -1635,6 +1635,10 @@ impl Node {
 	/// estimates, is raised to it, and one below 250 sat/kW (1 sat/vB) returns
 	/// [`Error::InvalidFeeRate`].
 	///
+	/// The fee for our contribution is paid from our channel balance, on top of
+	/// `splice_amount_sats`. If our outbound capacity can't cover both, this fails with
+	/// [`Error::InsufficientFunds`].
+	///
 	/// # Experimental API
 	///
 	/// This API is experimental. Currently, a splice-out will be marked as an inbound payment if
