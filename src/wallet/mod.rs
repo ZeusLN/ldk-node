@@ -334,7 +334,8 @@ impl Wallet {
 	///
 	/// If `utxos` is given, the transaction spends exactly those, as a funding transaction built
 	/// from them does. Otherwise it may spend any of our outputs, except those that cost more to
-	/// spend than they hold, which coin selection leaves out too.
+	/// spend than they hold, which coin selection leaves out too, and unconfirmed ones we didn't
+	/// create, such as incoming deposits, which our spendable balance leaves out.
 	pub(crate) fn get_max_funding_amount(
 		&self, cur_anchor_reserve_sats: u64, fee_rate: FeeRate, utxos: Option<&[OutPoint]>,
 	) -> Result<u64, Error> {
@@ -360,10 +361,14 @@ impl Wallet {
 			(None, cur_anchor_reserve_sats)
 		};
 
-		let uneconomical_outpoints: Vec<OutPoint> = if utxos.is_none() {
+		let excluded_outpoints: Vec<OutPoint> = if utxos.is_none() {
 			locked_wallet
 				.list_unspent()
-				.filter(|utxo| !is_economical_input(utxo.txout.value, fee_rate))
+				.filter(|utxo| {
+					let untrusted_pending = utxo.keychain == KeychainKind::External
+						&& !utxo.chain_position.is_confirmed();
+					untrusted_pending || !is_economical_input(utxo.txout.value, fee_rate)
+				})
 				.map(|utxo| utxo.outpoint)
 				.collect()
 		} else {
@@ -384,7 +389,7 @@ impl Wallet {
 				tx_builder.manually_selected_only();
 			},
 			None => {
-				tx_builder.drain_wallet().unspendable(uneconomical_outpoints);
+				tx_builder.drain_wallet().unspendable(excluded_outpoints);
 			},
 		}
 		if let Some(address_info) = anchor_address {

@@ -247,6 +247,59 @@ async fn open_channel_fund_max_without_anchor_reserve() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn open_channel_fee_check_leaves_out_unconfirmed_deposits() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::Esplora(&electrsd);
+	let (node_a, node_b) = setup_two_nodes(&chain_source, false, true, false);
+
+	let premine_amount_sat = 1_000_000;
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![
+			node_a.onchain_payment().new_address().unwrap(),
+			node_b.onchain_payment().new_address().unwrap(),
+		],
+		Amount::from_sat(premine_amount_sat),
+	)
+	.await;
+
+	// An incoming deposit that hasn't confirmed yet isn't part of our spendable balance.
+	let deposit_sat = 10_000;
+	let deposit_txid = distribute_funds_unconfirmed(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![node_a.onchain_payment().new_address().unwrap()],
+		Amount::from_sat(deposit_sat),
+	)
+	.await;
+	wait_for_tx(&electrsd.client, deposit_txid).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	let balances = node_a.list_balances();
+	assert_eq!(balances.total_onchain_balance_sats, premine_amount_sat + deposit_sat);
+	assert_eq!(balances.spendable_onchain_balance_sats, premine_amount_sat);
+
+	// The amount and the anchor reserve fit in our spendable balance, leaving nothing for the
+	// funding fee. Only the deposit could pay it, which the funding transaction wouldn't spend.
+	let anchor_reserve_sat = 25_000;
+	let address_b = node_b.listening_addresses().unwrap().first().unwrap().clone();
+	assert_eq!(
+		Err(NodeError::InsufficientFunds),
+		node_a.open_channel(
+			node_b.node_id(),
+			address_b,
+			premine_amount_sat - anchor_reserve_sat,
+			None,
+			None
+		)
+	);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn open_channel_fund_max_retains_anchor_reserve() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = TestChainSource::Esplora(&electrsd);
