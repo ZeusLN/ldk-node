@@ -1402,6 +1402,11 @@ async fn run_splice_channel_test(bitcoind_chain_source: bool) {
 		node_b.splice_in(&user_channel_id_b, node_a.node_id(), 5_000_000, None),
 		Err(NodeError::InsufficientFunds),
 	);
+	// An amount whose sum with the channel's value overflows is refused, not a panic.
+	assert_eq!(
+		node_b.splice_in(&user_channel_id_b, node_a.node_id(), u64::MAX - 1_000, None),
+		Err(NodeError::InsufficientFunds),
+	);
 	assert_eq!(
 		node_b.splice_out(&user_channel_id_b, node_a.node_id(), &address, amount_msat / 1000, None),
 		Err(NodeError::InsufficientFunds),

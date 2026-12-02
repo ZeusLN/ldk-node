@@ -1526,8 +1526,21 @@ impl Node {
 				satisfaction_weight: EMPTY_SCRIPT_SIG_WEIGHT + FUNDING_TRANSACTION_WITNESS_WEIGHT,
 			};
 
+			// An amount this large can't be covered anyway, and adding it would overflow.
+			let shared_output_value = shared_input
+				.previous_utxo
+				.value
+				.checked_add(Amount::from_sat(splice_amount_sats))
+				.ok_or_else(|| {
+					log_error!(
+						self.logger,
+						"Unable to splice-in due to insufficient funds. Required: {}sats",
+						splice_amount_sats
+					);
+					Error::InsufficientFunds
+				})?;
 			let shared_output = bitcoin::TxOut {
-				value: shared_input.previous_utxo.value + Amount::from_sat(splice_amount_sats),
+				value: shared_output_value,
 				// will not actually be the exact same script pubkey after splice
 				// but it is the same size and good enough for coin selection purposes
 				script_pubkey: funding_output.script_pubkey.clone(),
