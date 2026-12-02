@@ -171,6 +171,10 @@ const LDK_SPLICE_P2WPKH_INPUT_WEIGHT: u64 = P2WPKH_INPUT_WEIGHT - 1;
 /// The weight of a P2WPKH output: value, script length and script.
 pub(crate) const P2WPKH_OUTPUT_WEIGHT: u64 = (8 + 1 + 22) * WITNESS_SCALE_FACTOR as u64;
 
+/// The dust limit LDK applies to our outputs in a splice transaction: `holder_dust_limit_satoshis`,
+/// which LDK sets to its crate-private `MIN_CHAN_DUST_LIMIT_SATOSHIS`.
+const LDK_HOLDER_DUST_LIMIT_SATS: u64 = 354;
+
 /// The weight of a splice transaction we pay for as its initiator, besides our own inputs and
 /// outputs: its common fields, the input spending the current funding output and the new funding
 /// output.
@@ -211,22 +215,27 @@ pub(crate) fn splice_out_fee_sats(output: &TxOut, fee_rate_per_kw: u32) -> u64 {
 /// output and the new funding output, along with our inputs. If less than the dust limit is left
 /// beyond the amount and that fee, all of it goes to fees. Otherwise, the change output pays for
 /// itself, and is dropped too if no more than the dust limit is left after that.
+///
+/// LDK keeps this crate-private, so this is a copy of `calculate_change_output_value` in
+/// `lightning/src/ln/interactivetxs.rs` and of the change output fee in
+/// `FundingNegotiationContext::into_interactive_tx_constructor` in `lightning/src/ln/channel.rs`,
+/// as of rust-lightning `4d46c56` (LDK 0.2.8 with ZEUS's patches), built with LDK's default
+/// `grind_signatures` feature. Check both against this, and the constants it uses, on every
+/// rust-lightning bump: `splice_in_wallet_spend_matches_the_splice_transaction` only catches a
+/// difference on regtest.
 pub(crate) fn splice_in_wallet_spend_sats(
 	inputs_sats: u64, input_count: usize, splice_amount_sats: u64, fee_rate_per_kw: u32,
 ) -> u64 {
-	// The dust limit LDK applies to our outputs in the splice transaction.
-	const HOLDER_DUST_LIMIT_SATS: u64 = 354;
-
 	let weight = SPLICE_INITIATOR_WEIGHT + input_count as u64 * LDK_SPLICE_P2WPKH_INPUT_WEIGHT;
 	let remaining_sats = inputs_sats
 		.saturating_sub(splice_amount_sats)
 		.saturating_sub(fee_for_weight(fee_rate_per_kw, weight));
-	let change_sats = if remaining_sats < HOLDER_DUST_LIMIT_SATS {
+	let change_sats = if remaining_sats < LDK_HOLDER_DUST_LIMIT_SATS {
 		0
 	} else {
 		let change_sats =
 			remaining_sats.saturating_sub(fee_for_weight(fee_rate_per_kw, P2WPKH_OUTPUT_WEIGHT));
-		if change_sats > HOLDER_DUST_LIMIT_SATS {
+		if change_sats > LDK_HOLDER_DUST_LIMIT_SATS {
 			change_sats
 		} else {
 			0
@@ -296,8 +305,8 @@ mod tests {
 
 	use super::{
 		splice_fee_rate_per_kw, splice_in_wallet_spend_sats, splice_out_fee_sats,
-		LDK_SPLICE_P2WPKH_INPUT_WEIGHT, MIN_SPLICE_FEE_RATE, P2WPKH_INPUT_WEIGHT,
-		P2WPKH_OUTPUT_WEIGHT,
+		LDK_HOLDER_DUST_LIMIT_SATS, LDK_SPLICE_P2WPKH_INPUT_WEIGHT, MIN_SPLICE_FEE_RATE,
+		P2WPKH_INPUT_WEIGHT, P2WPKH_OUTPUT_WEIGHT, SPLICE_INITIATOR_WEIGHT,
 	};
 
 	#[test]
@@ -348,6 +357,18 @@ mod tests {
 		assert_eq!(P2WPKH_INPUT_WEIGHT, 272);
 		assert_eq!(LDK_SPLICE_P2WPKH_INPUT_WEIGHT, 271);
 		assert_eq!(P2WPKH_OUTPUT_WEIGHT, 124);
+	}
+
+	// The values LDK uses at rust-lightning 4d46c56, which `splice_in_wallet_spend_sats` and
+	// `splice_out_fee_sats` copy. If one changes with a rust-lightning bump, check those functions
+	// against LDK's again before updating it here.
+	#[test]
+	fn ldk_splice_constants() {
+		// `TX_COMMON_FIELDS_WEIGHT`, the shared input (`BASE_INPUT_WEIGHT`,
+		// `EMPTY_SCRIPT_SIG_WEIGHT` and `FUNDING_TRANSACTION_WITNESS_WEIGHT`, less 1 WU for
+		// `grind_signatures`) and the P2WSH funding output.
+		assert_eq!(SPLICE_INITIATOR_WEIGHT, 42 + 383 + 172);
+		assert_eq!(LDK_HOLDER_DUST_LIMIT_SATS, 354);
 	}
 
 	#[test]
