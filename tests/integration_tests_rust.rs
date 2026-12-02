@@ -423,6 +423,79 @@ async fn open_channel_with_utxos_fee_must_fit_the_utxos() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn open_channel_with_utxos_reserve_counts_only_their_fee() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::Esplora(&electrsd);
+	let (node_a, node_b) = setup_two_nodes(&chain_source, false, true, false);
+
+	// Node A holds a large output and twenty small ones, together less than the anchor reserve.
+	let large_utxo_sat = 1_000_000;
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![
+			node_a.onchain_payment().new_address().unwrap(),
+			node_b.onchain_payment().new_address().unwrap(),
+		],
+		Amount::from_sat(large_utxo_sat),
+	)
+	.await;
+	let small_utxo_addresses =
+		(0..20).map(|_| node_a.onchain_payment().new_address().unwrap()).collect();
+	distribute_funds_unconfirmed(
+		&bitcoind.client,
+		&electrsd.client,
+		small_utxo_addresses,
+		Amount::from_sat(1_000),
+	)
+	.await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	let large_utxo = node_a
+		.onchain_payment()
+		.list_utxos()
+		.unwrap()
+		.into_iter()
+		.find(|utxo| utxo.value_sats == large_utxo_sat)
+		.unwrap();
+	let large_outpoint =
+		OutPoint { txid: Txid::from_str(&large_utxo.txid).unwrap(), vout: large_utxo.vout };
+
+	// Funding from the large output alone leaves its change and the small outputs, enough for the
+	// reserve. Draining all 21 outputs would pay for 20 more inputs, which the funding
+	// transaction doesn't spend, and leave too little.
+	let anchor_reserve_sat = 25_000;
+	let address_b = node_b.listening_addresses().unwrap().first().unwrap().clone();
+	node_a
+		.open_channel_with_utxos(
+			node_b.node_id(),
+			address_b,
+			994_000,
+			None,
+			None,
+			vec![large_outpoint],
+		)
+		.unwrap();
+	let funding_txo = expect_channel_pending_event!(node_a, node_b.node_id());
+	expect_channel_pending_event!(node_b, node_a.node_id());
+	wait_for_tx(&electrsd.client, funding_txo.txid).await;
+
+	node_a.sync_wallets().unwrap();
+	let balances = node_a.list_balances();
+	assert!(
+		balances.total_onchain_balance_sats >= anchor_reserve_sat,
+		"the funding transaction left {}sats on-chain, less than the {}sats anchor reserve",
+		balances.total_onchain_balance_sats,
+		anchor_reserve_sat,
+	);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn multi_hop_sending() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let esplora_url = format!("http://{}", electrsd.esplora_url.as_ref().unwrap());

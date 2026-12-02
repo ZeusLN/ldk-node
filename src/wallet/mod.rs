@@ -53,7 +53,7 @@ use crate::logger::{log_debug, log_error, log_info, log_trace, LdkLogger, Logger
 use crate::payment::store::ConfirmationStatus;
 use crate::payment::{PaymentDetails, PaymentDirection, PaymentStatus};
 use crate::types::{Broadcaster, PaymentStore};
-use crate::Error;
+use crate::{Error, FundingAmount};
 
 pub(crate) enum OnchainSendAmount {
 	ExactRetainingReserve { amount_sats: u64, cur_anchor_reserve_sats: u64 },
@@ -434,16 +434,44 @@ impl Wallet {
 		Ok(max_amount)
 	}
 
-	/// Checks that we can fund a new channel of `amount_sats` at `fee_rate`, from `utxos` if given,
+	/// Checks that we can fund a new channel with `amount` at `fee_rate`, from `utxos` if given,
 	/// while retaining the anchor reserve of our existing channels, `cur_anchor_reserve_sats`, and
-	/// of the new one, `new_channel_reserve_sats`. Fails with [`Error::InsufficientFunds`]
-	/// otherwise.
+	/// of the new one, `new_channel_reserve_sats`, and returns the channel's amount. Fails with
+	/// [`Error::InsufficientFunds`] otherwise.
 	pub(crate) fn check_funds_for_new_channel(
-		&self, amount_sats: u64, cur_anchor_reserve_sats: u64, new_channel_reserve_sats: u64,
+		&self, amount: FundingAmount, cur_anchor_reserve_sats: u64, new_channel_reserve_sats: u64,
 		fee_rate: FeeRate, utxos: Option<&[OutPoint]>,
-	) -> Result<(), Error> {
+	) -> Result<u64, Error> {
 		let spendable_amount_sats =
 			self.get_spendable_amount_sats(cur_anchor_reserve_sats).unwrap_or(0);
+		let total_anchor_reserve_sats =
+			cur_anchor_reserve_sats.saturating_add(new_channel_reserve_sats);
+
+		// The funding transaction's fee is paid from the same on-chain funds, so we can't fund more
+		// than we would when opening the channel with all of them.
+		let max_amount = match utxos {
+			None => self.get_max_funding_amount(total_anchor_reserve_sats, fee_rate, None)?,
+			Some(utxos) => {
+				// A funding transaction built from `utxos` spends only those, so they have to cover
+				// the amount and the fee, while the rest of our funds keep the reserve.
+				let utxos_max_amount = self.get_max_funding_amount(0, fee_rate, Some(utxos))?;
+				let utxos_value_sats = self.get_utxos_value_sats(utxos);
+				// Funding less than all of them leaves change, which pays for its own output.
+				let funding_fee_sats = utxos_value_sats
+					.saturating_sub(utxos_max_amount)
+					.saturating_add(p2wpkh_output_fee_sats(fee_rate));
+				let reserve_max_amount = spendable_amount_sats
+					.saturating_sub(new_channel_reserve_sats)
+					.saturating_sub(funding_fee_sats);
+				utxos_max_amount.min(reserve_max_amount)
+			},
+		};
+
+		let amount_sats = match amount {
+			FundingAmount::Exact { amount_sats } => amount_sats,
+			FundingAmount::Max => max_amount,
+		};
+
 		let required_funds_sats = amount_sats.saturating_add(new_channel_reserve_sats);
 		if spendable_amount_sats < required_funds_sats {
 			log_error!(self.logger,
@@ -453,11 +481,6 @@ impl Wallet {
 			return Err(Error::InsufficientFunds);
 		}
 
-		// The funding transaction's fee is paid from the same on-chain funds, so we can't fund more
-		// than we would when opening the channel with all of them.
-		let total_anchor_reserve_sats =
-			cur_anchor_reserve_sats.saturating_add(new_channel_reserve_sats);
-		let max_amount = self.get_max_funding_amount(total_anchor_reserve_sats, fee_rate, None)?;
 		if amount_sats > max_amount {
 			log_error!(
 				self.logger,
@@ -470,23 +493,17 @@ impl Wallet {
 			return Err(Error::InsufficientFunds);
 		}
 
-		// A funding transaction built from `utxos` spends only those, so they have to cover the
-		// amount and the fee by themselves. The checks above keep the reserve.
-		if let Some(utxos) = utxos {
-			let max_amount = self.get_max_funding_amount(0, fee_rate, Some(utxos))?;
-			if amount_sats > max_amount {
-				log_error!(
-					self.logger,
-					"Unable to create channel due to insufficient funds in the given UTXOs. Requested: {}sats, Maximum: {}sats (fee rate: {} sat/kw)",
-					amount_sats,
-					max_amount,
-					fee_rate.to_sat_per_kwu(),
-				);
-				return Err(Error::InsufficientFunds);
-			}
-		}
+		Ok(amount_sats)
+	}
 
-		Ok(())
+	fn get_utxos_value_sats(&self, utxos: &[OutPoint]) -> u64 {
+		self.inner
+			.lock()
+			.unwrap()
+			.list_unspent()
+			.filter(|utxo| utxos.contains(&utxo.outpoint))
+			.map(|utxo| utxo.txout.value.to_sat())
+			.sum()
 	}
 
 	pub(crate) fn get_new_address(&self) -> Result<bitcoin::Address, Error> {
@@ -1358,6 +1375,12 @@ impl ChangeDestinationSource for WalletKeysManager {
 /// script_sig, plus a witness of the item count, a signature and a public key.
 const P2WPKH_INPUT_WEIGHT_WU: u64 =
 	(32 + 4 + 4 + 1) * WITNESS_SCALE_FACTOR as u64 + (1 + 1 + 72 + 1 + 33);
+
+/// Returns the fee for a P2WPKH output at `fee_rate`: value, script length and script.
+fn p2wpkh_output_fee_sats(fee_rate: FeeRate) -> u64 {
+	const P2WPKH_OUTPUT_WEIGHT_WU: u64 = (8 + 1 + 22) * WITNESS_SCALE_FACTOR as u64;
+	fee_rate.fee_wu(Weight::from_wu(P2WPKH_OUTPUT_WEIGHT_WU)).map_or(0, |fee| fee.to_sat())
+}
 
 /// Returns whether an output of ours holding `value` is worth more than spending it costs at
 /// `fee_rate`.

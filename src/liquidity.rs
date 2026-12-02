@@ -51,7 +51,10 @@ use crate::runtime::Runtime;
 use crate::types::{
 	Broadcaster, ChannelManager, DynStore, KeysManager, LiquidityManager, PeerManager, Wallet,
 };
-use crate::{new_channel_anchor_reserve_sats, total_anchor_channels_reserve_sats, Config, Error};
+use crate::{
+	new_channel_anchor_reserve_sats, total_anchor_channels_reserve_sats, Config, Error,
+	FundingAmount,
+};
 
 const LIQUIDITY_REQUEST_TIMEOUT_SECS: u64 = 5;
 
@@ -807,7 +810,7 @@ where
 				if self
 					.wallet
 					.check_funds_for_new_channel(
-						channel_amount_sats,
+						FundingAmount::Exact { amount_sats: channel_amount_sats },
 						total_anchor_channels_reserve_sats(&self.channel_manager, &self.config),
 						new_channel_anchor_reserve_sats(
 							&self.config,

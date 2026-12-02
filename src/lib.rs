@@ -1150,30 +1150,23 @@ impl Node {
 		let new_channel_reserve_sats =
 			new_channel_anchor_reserve_sats(&self.config, &init_features, &node_id);
 
-		let channel_amount_sats = match channel_amount {
-			FundingAmount::Exact { amount_sats } => amount_sats,
-			// Funding with all of our funds still retains the anchor reserve, which we need to
-			// fee-bump our anchor channels' transactions on force-close.
-			FundingAmount::Max => {
-				let amount_sats = self.wallet.get_max_funding_amount(
-					cur_anchor_reserve_sats.saturating_add(new_channel_reserve_sats),
-					funding_fee_rate,
-					utxos.as_deref(),
-				)?;
-				log_info!(self.logger, "Estimated max channel funding amount: {}sats", amount_sats);
-				amount_sats
-			},
-		};
-
 		// Check funds availability after connection (includes anchor reserve and funding fee
-		// calculation).
-		self.wallet.check_funds_for_new_channel(
-			channel_amount_sats,
+		// calculation). Funding with all of our funds still retains the anchor reserve, which we
+		// need to fee-bump our anchor channels' transactions on force-close.
+		let channel_amount_sats = self.wallet.check_funds_for_new_channel(
+			channel_amount,
 			cur_anchor_reserve_sats,
 			new_channel_reserve_sats,
 			funding_fee_rate,
 			utxos.as_deref(),
 		)?;
+		if let FundingAmount::Max = channel_amount {
+			log_info!(
+				self.logger,
+				"Estimated max channel funding amount: {}sats",
+				channel_amount_sats
+			);
+		}
 
 		let mut user_config = default_user_config(&self.config);
 		user_config.channel_handshake_config.announce_for_forwarding = announce_for_forwarding;
@@ -2419,7 +2412,8 @@ impl_writeable_tlv_based!(NodeMetrics, {
 });
 
 /// The amount to fund a new channel with.
-enum FundingAmount {
+#[derive(Clone, Copy)]
+pub(crate) enum FundingAmount {
 	/// Exactly `amount_sats`.
 	Exact { amount_sats: u64 },
 	/// The most our on-chain funds, or the given UTXOs, can fund while retaining the anchor
