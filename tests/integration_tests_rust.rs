@@ -247,6 +247,51 @@ async fn open_channel_fund_max_without_anchor_reserve() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn open_channel_fund_max_retains_anchor_reserve() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::Esplora(&electrsd);
+	// Neither node trusts the other, so the new anchor channel needs a reserve. Node B needs funds
+	// of its own to retain one.
+	let (node_a, node_b) = setup_two_nodes(&chain_source, false, true, false);
+
+	let premine_amount_sat = 1_000_000;
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![
+			node_a.onchain_payment().new_address().unwrap(),
+			node_b.onchain_payment().new_address().unwrap(),
+		],
+		Amount::from_sat(premine_amount_sat),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	let address_b = node_b.listening_addresses().unwrap().first().unwrap().clone();
+	node_a.open_channel_fund_max(node_b.node_id(), address_b, None, None, None).unwrap();
+	let funding_txo = expect_channel_pending_event!(node_a, node_b.node_id());
+	expect_channel_pending_event!(node_b, node_a.node_id());
+	wait_for_tx(&electrsd.client, funding_txo.txid).await;
+
+	node_a.sync_wallets().unwrap();
+	let anchor_reserve_sat = 25_000;
+	let channel = node_a.list_channels().into_iter().next().unwrap();
+	assert!(channel.channel_value_sats > premine_amount_sat - anchor_reserve_sat - 1_000);
+	let balances = node_a.list_balances();
+	assert_eq!(balances.total_anchor_channels_reserve_sats, anchor_reserve_sat);
+	assert!(
+		balances.total_onchain_balance_sats >= anchor_reserve_sat,
+		"funding with all funds left {}sats on-chain, less than the {}sats anchor reserve",
+		balances.total_onchain_balance_sats,
+		anchor_reserve_sat,
+	);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn open_channel_with_utxos_fee_must_fit_the_utxos() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = TestChainSource::Esplora(&electrsd);

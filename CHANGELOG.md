@@ -27,6 +27,9 @@
   (#1204)
 - When acting as an LSPS2 service, we likewise account for the funding transaction's fee when
   checking that a JIT channel can be opened while retaining the anchor reserve. (#1204)
+- `Node::open_channel_fund_max` and `Node::open_announced_channel_fund_max` now retain the anchor
+  reserve, as the other opens do. Previously, they failed with `NodeError::InsufficientFunds`
+  whenever a reserve applied.
 
 ## Compatibility Notes
 - The new `min_fee_rate` argument of `Node::splice_in` and `Node::splice_out` is required, so

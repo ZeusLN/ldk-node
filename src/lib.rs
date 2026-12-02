@@ -1140,14 +1140,26 @@ impl Node {
 		let funding_fee_rate =
 			self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
 
+		let init_features = self
+			.peer_manager
+			.peer_by_node_id(&node_id)
+			.ok_or(Error::ConnectionFailed)?
+			.init_features;
+		let cur_anchor_reserve_sats =
+			total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
+		let new_channel_reserve_sats =
+			new_channel_anchor_reserve_sats(&self.config, &init_features, &node_id);
+
 		let channel_amount_sats = match channel_amount {
 			FundingAmount::Exact { amount_sats } => amount_sats,
-			// For fund_max, don't subtract any anchor reserve — the user wants
-			// maximum channel capacity. Existing wallet UTXOs or future deposits
-			// can cover anchor fee-bumping if needed.
+			// Funding with all of our funds still retains the anchor reserve, which we need to
+			// fee-bump our anchor channels' transactions on force-close.
 			FundingAmount::Max => {
-				let amount_sats =
-					self.wallet.get_max_funding_amount(0, funding_fee_rate, utxos.as_deref())?;
+				let amount_sats = self.wallet.get_max_funding_amount(
+					cur_anchor_reserve_sats.saturating_add(new_channel_reserve_sats),
+					funding_fee_rate,
+					utxos.as_deref(),
+				)?;
 				log_info!(self.logger, "Estimated max channel funding amount: {}sats", amount_sats);
 				amount_sats
 			},
@@ -1155,15 +1167,10 @@ impl Node {
 
 		// Check funds availability after connection (includes anchor reserve and funding fee
 		// calculation).
-		let init_features = self
-			.peer_manager
-			.peer_by_node_id(&node_id)
-			.ok_or(Error::ConnectionFailed)?
-			.init_features;
 		self.wallet.check_funds_for_new_channel(
 			channel_amount_sats,
-			total_anchor_channels_reserve_sats(&self.channel_manager, &self.config),
-			new_channel_anchor_reserve_sats(&self.config, &init_features, &node_id),
+			cur_anchor_reserve_sats,
+			new_channel_reserve_sats,
 			funding_fee_rate,
 			utxos.as_deref(),
 		)?;
@@ -1398,6 +1405,9 @@ impl Node {
 
 	/// Connect to a node and open a new unannounced channel, funding it with the maximum
 	/// possible amount from the on-chain wallet.
+	///
+	/// If Anchor channels are enabled, the anchor reserve of our existing channels and of the new
+	/// one is retained, as for the other opens.
 	pub fn open_channel_fund_max(
 		&self, node_id: PublicKey, address: SocketAddress, push_to_counterparty_msat: Option<u64>,
 		channel_config: Option<ChannelConfig>, utxos: Option<Vec<OutPoint>>,
@@ -1417,6 +1427,9 @@ impl Node {
 
 	/// Connect to a node and open a new announced channel, funding it with the maximum
 	/// possible amount from the on-chain wallet.
+	///
+	/// If Anchor channels are enabled, the anchor reserve of our existing channels and of the new
+	/// one is retained, as for the other opens.
 	pub fn open_announced_channel_fund_max(
 		&self, node_id: PublicKey, address: SocketAddress, push_to_counterparty_msat: Option<u64>,
 		channel_config: Option<ChannelConfig>, utxos: Option<Vec<OutPoint>>,
@@ -2409,7 +2422,8 @@ impl_writeable_tlv_based!(NodeMetrics, {
 enum FundingAmount {
 	/// Exactly `amount_sats`.
 	Exact { amount_sats: u64 },
-	/// The most our on-chain funds, or the given UTXOs, can fund, retaining no anchor reserve.
+	/// The most our on-chain funds, or the given UTXOs, can fund while retaining the anchor
+	/// reserve.
 	Max,
 }
 
