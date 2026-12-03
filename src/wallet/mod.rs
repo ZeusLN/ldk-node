@@ -13,6 +13,7 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 use bdk_chain::spk_client::{FullScanRequest, SyncRequest};
+use bdk_wallet::coin_selection::LargestFirstCoinSelection;
 use bdk_wallet::descriptor::ExtendedDescriptor;
 #[allow(deprecated)]
 use bdk_wallet::SignOptions;
@@ -557,7 +558,10 @@ impl Wallet {
 		output_script: ScriptBuf, amount: Amount, fee_rate: FeeRate, locktime: LockTime,
 		utxos: Option<&[OutPoint]>, excluded_outpoints: &[OutPoint], dry_run: bool,
 	) -> Result<Psbt, Error> {
-		let mut tx_builder = locked_wallet.build_tx();
+		// BDK's default coin selection falls back to a random draw, so the funds check's dry run
+		// and the funding transaction could select different inputs and pay different fees.
+		// Selecting the largest outputs first picks the same ones from the same wallet.
+		let mut tx_builder = locked_wallet.build_tx().coin_selection(LargestFirstCoinSelection);
 		tx_builder.add_recipient(output_script, amount).fee_rate(fee_rate).nlocktime(locktime);
 		match utxos {
 			Some(utxos) => {
