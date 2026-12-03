@@ -359,46 +359,19 @@ impl Wallet {
 		}
 
 		// A reserve too small for an output of its own is kept back from the funding amount.
-		let (anchor_address, reserve_kept_back_sats) = if cur_anchor_reserve_sats > DUST_LIMIT_SATS
-		{
-			(Some(locked_wallet.peek_address(KeychainKind::Internal, 0)), 0)
-		} else {
-			(None, cur_anchor_reserve_sats)
-		};
+		let reserve_kept_back_sats =
+			if cur_anchor_reserve_sats > DUST_LIMIT_SATS { 0 } else { cur_anchor_reserve_sats };
 
 		// Use a dummy P2WSH script (34 bytes) to match the size of a real funding output.
 		let dummy_p2wsh_script = ScriptBuf::new().to_p2wsh();
-
-		let mut tx_builder = locked_wallet.build_tx();
-		tx_builder.drain_to(dummy_p2wsh_script.clone()).fee_rate(fee_rate);
-		match utxos {
-			Some(utxos) => {
-				tx_builder.add_utxos(utxos).map_err(|e| {
-					log_error!(self.logger, "Failed to add UTXOs {:?}: {}", utxos, e);
-					Error::OnchainTxCreationFailed
-				})?;
-				tx_builder.manually_selected_only();
-			},
-			None => {
-				tx_builder.drain_wallet().unspendable(excluded_outpoints.to_vec());
-			},
-		}
-		if let Some(address_info) = anchor_address {
-			tx_builder.add_recipient(
-				address_info.address.script_pubkey(),
-				Amount::from_sat(cur_anchor_reserve_sats),
-			);
-		}
-
-		let psbt = tx_builder.finish().map_err(|err| {
-			log_error!(self.logger, "Failed to create temporary drain transaction: {}", err);
-			err
-		})?;
-
-		// Note we intentionally don't `cancel_tx` the temporary transaction: draining to a fixed
-		// script means BDK neither reserves a change address nor locks inputs for it. Cancelling it
-		// would instead clear the usage mark on the anchor reserve placeholder address, which a
-		// pending transaction may have reserved as its change address, leading to address reuse.
+		let psbt = self.build_reserve_retaining_drain_psbt(
+			locked_wallet,
+			dummy_p2wsh_script.clone(),
+			cur_anchor_reserve_sats,
+			fee_rate,
+			utxos,
+			excluded_outpoints,
+		)?;
 
 		let max_amount = psbt
 			.unsigned_tx
@@ -423,6 +396,50 @@ impl Wallet {
 		}
 
 		Ok(max_amount)
+	}
+
+	/// Builds a transaction draining our funds to `drain_script` at `fee_rate` that pays
+	/// `reserve_sats` back to us as an output of its own, unless it's too small for one. It spends
+	/// exactly `utxos` if given, or else any of our funds except `excluded_outpoints`.
+	///
+	/// The transaction is only for working out amounts and fees, and we intentionally don't
+	/// `cancel_tx` it: draining to a fixed script means BDK neither reserves a change address nor
+	/// locks inputs for it. Cancelling it would instead clear the usage mark on the anchor reserve
+	/// placeholder address, which a pending transaction may have reserved as its change address,
+	/// leading to address reuse.
+	fn build_reserve_retaining_drain_psbt(
+		&self, locked_wallet: &mut PersistedWallet<KVStoreWalletPersister>,
+		drain_script: ScriptBuf, reserve_sats: u64, fee_rate: FeeRate, utxos: Option<&[OutPoint]>,
+		excluded_outpoints: &[OutPoint],
+	) -> Result<Psbt, Error> {
+		let reserve_address = (reserve_sats > DUST_LIMIT_SATS)
+			.then(|| locked_wallet.peek_address(KeychainKind::Internal, 0));
+
+		let mut tx_builder = locked_wallet.build_tx();
+		tx_builder.drain_to(drain_script).fee_rate(fee_rate);
+		match utxos {
+			Some(utxos) => {
+				tx_builder.add_utxos(utxos).map_err(|e| {
+					log_error!(self.logger, "Failed to add UTXOs {:?}: {}", utxos, e);
+					Error::OnchainTxCreationFailed
+				})?;
+				tx_builder.manually_selected_only();
+			},
+			None => {
+				tx_builder.drain_wallet().unspendable(excluded_outpoints.to_vec());
+			},
+		}
+		if let Some(address_info) = reserve_address {
+			tx_builder.add_recipient(
+				address_info.address.script_pubkey(),
+				Amount::from_sat(reserve_sats),
+			);
+		}
+
+		tx_builder.finish().map_err(|err| {
+			log_error!(self.logger, "Failed to create temporary drain transaction: {}", err);
+			Error::from(err)
+		})
 	}
 
 	/// Checks that we can fund a new channel with `amount` at `fee_rate`, from `utxos` if given,
@@ -717,7 +734,6 @@ impl Wallet {
 			let mut locked_wallet = self.inner.lock().unwrap();
 
 			// Prepare the tx_builder. We properly check the reserve requirements (again) further down.
-			const DUST_LIMIT_SATS: u64 = 546;
 			let mut tx_builder = match send_amount {
 				OnchainSendAmount::ExactRetainingReserve { amount_sats, .. } => {
 					let mut tx_builder = locked_wallet.build_tx();
@@ -728,34 +744,21 @@ impl Wallet {
 				OnchainSendAmount::AllRetainingReserve { cur_anchor_reserve_sats }
 					if cur_anchor_reserve_sats > DUST_LIMIT_SATS =>
 				{
-					let change_address_info = locked_wallet.peek_address(KeychainKind::Internal, 0);
 					let balance = locked_wallet.balance();
 					let spendable_amount_sats = self
 						.get_balances_inner(balance, cur_anchor_reserve_sats)
 						.map(|(_, s)| s)
 						.unwrap_or(0);
-					let tmp_tx = {
-						let mut tmp_tx_builder = locked_wallet.build_tx();
-						tmp_tx_builder
-							.drain_wallet()
-							.drain_to(address.script_pubkey())
-							.add_recipient(
-								change_address_info.address.script_pubkey(),
-								Amount::from_sat(cur_anchor_reserve_sats),
-							)
-							.fee_rate(fee_rate);
-						match tmp_tx_builder.finish() {
-							Ok(psbt) => psbt.unsigned_tx,
-							Err(err) => {
-								log_error!(
-									self.logger,
-									"Failed to create temporary transaction: {}",
-									err
-								);
-								return Err(err.into());
-							},
-						}
-					};
+					let tmp_tx = self
+						.build_reserve_retaining_drain_psbt(
+							&mut locked_wallet,
+							address.script_pubkey(),
+							cur_anchor_reserve_sats,
+							fee_rate,
+							None,
+							&[],
+						)?
+						.unsigned_tx;
 
 					let estimated_tx_fee = locked_wallet.calculate_fee(&tmp_tx).map_err(|e| {
 						log_error!(
@@ -765,12 +768,6 @@ impl Wallet {
 						);
 						e
 					})?;
-
-					// Note we intentionally don't `cancel_tx` the temporary transaction: draining
-					// to a fixed script means BDK neither reserves a change address nor locks
-					// inputs for it. Cancelling it would instead clear the usage mark on the
-					// anchor reserve placeholder address, which a pending transaction may have
-					// reserved as its change address, leading to address reuse.
 
 					let estimated_spendable_amount = Amount::from_sat(
 						spendable_amount_sats.saturating_sub(estimated_tx_fee.to_sat()),
