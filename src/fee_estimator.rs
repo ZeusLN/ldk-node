@@ -10,7 +10,7 @@ use std::sync::RwLock;
 
 use bitcoin::constants::WITNESS_SCALE_FACTOR;
 use bitcoin::transaction::InputWeightPrediction;
-use bitcoin::{FeeRate, TxOut};
+use bitcoin::{FeeRate, TxOut, Weight};
 use lightning::chain::chaininterface::{
 	ConfirmationTarget as LdkConfirmationTarget, FeeEstimator as LdkFeeEstimator,
 	FEERATE_FLOOR_SATS_PER_KW,
@@ -193,7 +193,9 @@ const SPLICE_INITIATOR_WEIGHT: u64 = {
 
 /// Returns the fee for `weight` at `fee_rate_per_kw`, rounded up, as LDK does.
 fn fee_for_weight(fee_rate_per_kw: u32, weight: u64) -> u64 {
-	(u64::from(fee_rate_per_kw) * weight).div_ceil(1000)
+	FeeRate::from_sat_per_kwu(u64::from(fee_rate_per_kw))
+		.fee_wu(Weight::from_wu(weight))
+		.map_or(u64::MAX, |fee| fee.to_sat())
 }
 
 /// Returns the fee, in sats, that a splice-out paying to `output` at `fee_rate_per_kw` takes from
