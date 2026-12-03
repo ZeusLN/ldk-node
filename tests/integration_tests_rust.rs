@@ -1828,7 +1828,7 @@ async fn splice_in_fee_does_not_spend_anchor_reserve() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn splice_in_wallet_spend_matches_the_splice_transaction() {
+async fn splice_in_spend_stays_within_its_bound() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = TestChainSource::Esplora(&electrsd);
 	let logs_a = Arc::new(CollectingLogWriter::new());
@@ -1871,17 +1871,19 @@ async fn splice_in_wallet_spend_matches_the_splice_transaction() {
 	expect_channel_ready_event!(node_a, node_b.node_id());
 	expect_channel_ready_event!(node_b, node_a.node_id());
 
-	// The anchor reserve check computes what the splice-in takes from our wallet by copying LDK's
-	// change calculation, so check that it took exactly that.
-	let computed_sat: u64 = logs_a
+	// The anchor reserve check bounds what the splice-in takes from our wallet without LDK's
+	// change calculation. It must not have taken more, nor much less: the bound leaves room for
+	// the change output's fee and the 546 sat dust limit, 856 sats at this feerate.
+	let bound_sat: u64 = logs_a
 		.lines()
 		.iter()
-		.find_map(|line| line.strip_prefix("Splice-in takes ")?.split("sats").next()?.parse().ok())
-		.expect("the splice-in logged what it takes from the wallet");
-	assert_eq!(
-		onchain_before_sat - node_a.list_balances().total_onchain_balance_sats,
-		computed_sat
-	);
+		.find_map(|line| {
+			line.strip_prefix("Splice-in takes at most ")?.split("sats").next()?.parse().ok()
+		})
+		.expect("the splice-in logged the most it takes from the wallet");
+	let spent_sat = onchain_before_sat - node_a.list_balances().total_onchain_balance_sats;
+	assert!(spent_sat <= bound_sat, "spent {}sats, bound {}sats", spent_sat, bound_sat);
+	assert!(bound_sat - spent_sat <= 1_000, "spent {}sats, bound {}sats", spent_sat, bound_sat);
 
 	node_a.stop().unwrap();
 	node_b.stop().unwrap();

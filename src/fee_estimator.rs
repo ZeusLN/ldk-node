@@ -163,28 +163,22 @@ pub(crate) fn splice_fee_rate_per_kw(fee_rate: FeeRate) -> Option<u32> {
 pub(crate) const P2WPKH_INPUT_WEIGHT: u64 =
 	(32 + 4 + 4) * WITNESS_SCALE_FACTOR as u64 + InputWeightPrediction::P2WPKH_MAX.weight().to_wu();
 
-/// The weight LDK counts for each P2WPKH input we contribute to a splice: 1 WU less than
-/// [`P2WPKH_INPUT_WEIGHT`], as its default `grind_signatures` feature makes our signature a byte
-/// shorter.
-const LDK_SPLICE_P2WPKH_INPUT_WEIGHT: u64 = P2WPKH_INPUT_WEIGHT - 1;
-
 /// The weight of a P2WPKH output: value, script length and script.
 pub(crate) const P2WPKH_OUTPUT_WEIGHT: u64 = (8 + 1 + 22) * WITNESS_SCALE_FACTOR as u64;
 
-/// The dust limit LDK applies to our outputs in a splice transaction: `holder_dust_limit_satoshis`,
-/// which LDK sets to its crate-private `MIN_CHAN_DUST_LIMIT_SATOSHIS`.
-const LDK_HOLDER_DUST_LIMIT_SATS: u64 = 354;
+/// The largest dust limit of a standard output, 546 sats for P2PKH. LDK drops change it would
+/// leave below its own dust limit, which can't be more than this.
+const MAX_DUST_LIMIT_SATS: u64 = 546;
 
 /// The weight of a splice transaction we pay for as its initiator, besides our own inputs and
-/// outputs: its common fields, the input spending the current funding output and the new funding
-/// output.
+/// outputs, with our signatures at their largest size: its common fields, the input spending the
+/// current funding output and the new funding output.
 const SPLICE_INITIATOR_WEIGHT: u64 = {
 	// Version, locktime, input count and output count, plus the segwit marker and flag.
 	const COMMON_FIELDS_WEIGHT: u64 = (4 + 4 + 1 + 1) * WITNESS_SCALE_FACTOR as u64 + 2;
-	// Outpoint, sequence and an empty script_sig, plus the 2-of-2 multisig witness. LDK takes 1 WU
-	// off, as its default `grind_signatures` feature makes our signature a byte shorter.
+	// Outpoint, sequence and an empty script_sig, plus the 2-of-2 multisig witness.
 	const FUNDING_INPUT_WEIGHT: u64 =
-		(32 + 4 + 4 + 1) * WITNESS_SCALE_FACTOR as u64 + FUNDING_TRANSACTION_WITNESS_WEIGHT - 1;
+		(32 + 4 + 4 + 1) * WITNESS_SCALE_FACTOR as u64 + FUNDING_TRANSACTION_WITNESS_WEIGHT;
 	// Value, script length and a P2WSH script.
 	const FUNDING_OUTPUT_WEIGHT: u64 = (8 + 1 + 34) * WITNESS_SCALE_FACTOR as u64;
 
@@ -198,52 +192,35 @@ fn fee_for_weight(fee_rate_per_kw: u32, weight: u64) -> u64 {
 		.map_or(u64::MAX, |fee| fee.to_sat())
 }
 
-/// Returns the fee, in sats, that a splice-out paying to `output` at `fee_rate_per_kw` takes from
-/// our channel balance.
+/// Returns the most fee, in sats, that a splice-out paying to `output` at `fee_rate_per_kw` takes
+/// from our channel balance.
 ///
 /// As the initiator, we pay for the transaction's common fields, the input spending the current
-/// funding output and the new funding output, along with our own output. This mirrors how LDK
-/// estimates the fee of our contribution when we call `ChannelManager::splice_channel`.
+/// funding output and the new funding output, along with our own output. LDK estimates it when we
+/// call `ChannelManager::splice_channel`, counting our signatures at most at their largest size.
 pub(crate) fn splice_out_fee_sats(output: &TxOut, fee_rate_per_kw: u32) -> u64 {
 	fee_for_weight(fee_rate_per_kw, SPLICE_INITIATOR_WEIGHT + output.weight().to_wu())
 }
 
-/// Returns the amount, in sats, that a splice-in of `splice_amount_sats` at `fee_rate_per_kw`
-/// takes from our on-chain wallet: our `input_count` P2WPKH inputs, worth `inputs_sats` in total,
-/// less the change they return to us.
+/// Returns the most a splice-in of `splice_amount_sats` at `fee_rate_per_kw` takes from our
+/// on-chain wallet, spending our `input_count` P2WPKH inputs, worth `inputs_sats` in total.
 ///
-/// This mirrors how LDK computes our change when we call `ChannelManager::splice_channel`. As the
-/// initiator, we pay for the transaction's common fields, the input spending the current funding
-/// output and the new funding output, along with our inputs. If less than the dust limit is left
-/// beyond the amount and that fee, all of it goes to fees. Otherwise, the change output pays for
-/// itself, and is dropped too if no more than the dust limit is left after that.
-///
-/// LDK keeps this crate-private, so this is a copy of `calculate_change_output_value` in
-/// `lightning/src/ln/interactivetxs.rs` and of the change output fee in
-/// `FundingNegotiationContext::into_interactive_tx_constructor` in `lightning/src/ln/channel.rs`,
-/// as of rust-lightning `4d46c56` (LDK 0.2.8 with ZEUS's patches), built with LDK's default
-/// `grind_signatures` feature. Check both against this, and the constants it uses, on every
-/// rust-lightning bump: `splice_in_wallet_spend_matches_the_splice_transaction` only catches a
-/// difference on regtest.
-pub(crate) fn splice_in_wallet_spend_sats(
+/// LDK computes our change inside `ChannelManager::splice_channel`, with code it keeps
+/// crate-private, so this bounds the result with transaction sizes alone rather than copying it. As
+/// the initiator, we pay for the transaction's common fields, the input spending the current
+/// funding output, the new funding output and our inputs, counted here with our signatures at
+/// their largest size. Change that LDK keeps pays for its own output, and change it drops as too
+/// small to keep is at most [`MAX_DUST_LIMIT_SATS`]. So the splice takes at most the amount, that
+/// fee, the change output's fee and that dust limit, and never more than our inputs.
+pub(crate) fn splice_in_max_wallet_spend_sats(
 	inputs_sats: u64, input_count: usize, splice_amount_sats: u64, fee_rate_per_kw: u32,
 ) -> u64 {
-	let weight = SPLICE_INITIATOR_WEIGHT + input_count as u64 * LDK_SPLICE_P2WPKH_INPUT_WEIGHT;
-	let remaining_sats = inputs_sats
-		.saturating_sub(splice_amount_sats)
-		.saturating_sub(fee_for_weight(fee_rate_per_kw, weight));
-	let change_sats = if remaining_sats < LDK_HOLDER_DUST_LIMIT_SATS {
-		0
-	} else {
-		let change_sats =
-			remaining_sats.saturating_sub(fee_for_weight(fee_rate_per_kw, P2WPKH_OUTPUT_WEIGHT));
-		if change_sats > LDK_HOLDER_DUST_LIMIT_SATS {
-			change_sats
-		} else {
-			0
-		}
-	};
-	inputs_sats - change_sats
+	let weight = SPLICE_INITIATOR_WEIGHT + input_count as u64 * P2WPKH_INPUT_WEIGHT;
+	splice_amount_sats
+		.saturating_add(fee_for_weight(fee_rate_per_kw, weight))
+		.saturating_add(fee_for_weight(fee_rate_per_kw, P2WPKH_OUTPUT_WEIGHT))
+		.saturating_add(MAX_DUST_LIMIT_SATS)
+		.min(inputs_sats)
 }
 
 pub(crate) fn get_all_conf_targets() -> [ConfirmationTarget; 10] {
@@ -306,9 +283,8 @@ mod tests {
 	use lightning::chain::chaininterface::FEERATE_FLOOR_SATS_PER_KW;
 
 	use super::{
-		splice_fee_rate_per_kw, splice_in_wallet_spend_sats, splice_out_fee_sats,
-		LDK_HOLDER_DUST_LIMIT_SATS, LDK_SPLICE_P2WPKH_INPUT_WEIGHT, MIN_SPLICE_FEE_RATE,
-		P2WPKH_INPUT_WEIGHT, P2WPKH_OUTPUT_WEIGHT, SPLICE_INITIATOR_WEIGHT,
+		splice_fee_rate_per_kw, splice_in_max_wallet_spend_sats, splice_out_fee_sats,
+		MIN_SPLICE_FEE_RATE, P2WPKH_INPUT_WEIGHT, P2WPKH_OUTPUT_WEIGHT, SPLICE_INITIATOR_WEIGHT,
 	};
 
 	#[test]
@@ -336,14 +312,14 @@ mod tests {
 
 	#[test]
 	fn splice_out_fee_covers_our_share_of_the_splice_transaction() {
-		// We pay for 597 WU of the splice transaction, plus our own output.
+		// We pay for 598 WU of the splice transaction, plus our own output.
 		let p2wpkh_output = TxOut {
 			value: Amount::from_sat(100_000),
 			script_pubkey: ScriptBuf::new_p2wpkh(&WPubkeyHash::all_zeros()),
 		};
 		assert_eq!(p2wpkh_output.weight().to_wu(), 124);
-		// 721 WU at 2,500 sat/kW is 1,802.5 sats, and at 253 sat/kW 182.413 sats, rounded up.
-		assert_eq!(splice_out_fee_sats(&p2wpkh_output, 2_500), 1_803);
+		// 722 WU at 2,500 sat/kW is 1,805 sats, and at 253 sat/kW 182.666 sats, rounded up.
+		assert_eq!(splice_out_fee_sats(&p2wpkh_output, 2_500), 1_805);
 		assert_eq!(splice_out_fee_sats(&p2wpkh_output, 253), 183);
 
 		let p2wsh_output = TxOut {
@@ -351,56 +327,42 @@ mod tests {
 			script_pubkey: ScriptBuf::new_p2wsh(&WScriptHash::all_zeros()),
 		};
 		assert_eq!(p2wsh_output.weight().to_wu(), 172);
-		assert_eq!(splice_out_fee_sats(&p2wsh_output, 2_500), 1_923);
+		assert_eq!(splice_out_fee_sats(&p2wsh_output, 2_500), 1_925);
 	}
 
 	#[test]
-	fn p2wpkh_weights() {
+	fn splice_weights() {
 		assert_eq!(P2WPKH_INPUT_WEIGHT, 272);
-		assert_eq!(LDK_SPLICE_P2WPKH_INPUT_WEIGHT, 271);
 		assert_eq!(P2WPKH_OUTPUT_WEIGHT, 124);
-	}
-
-	// The values LDK uses at rust-lightning 4d46c56, which `splice_in_wallet_spend_sats` and
-	// `splice_out_fee_sats` copy. If one changes with a rust-lightning bump, check those functions
-	// against LDK's again before updating it here.
-	#[test]
-	fn ldk_splice_constants() {
-		// `TX_COMMON_FIELDS_WEIGHT`, the shared input (`BASE_INPUT_WEIGHT`,
-		// `EMPTY_SCRIPT_SIG_WEIGHT` and `FUNDING_TRANSACTION_WITNESS_WEIGHT`, less 1 WU for
-		// `grind_signatures`) and the P2WSH funding output.
-		assert_eq!(SPLICE_INITIATOR_WEIGHT, 42 + 383 + 172);
-		assert_eq!(LDK_HOLDER_DUST_LIMIT_SATS, 354);
+		// The common fields, the shared input with its 2-of-2 multisig witness, and the P2WSH
+		// funding output.
+		assert_eq!(SPLICE_INITIATOR_WEIGHT, 42 + 384 + 172);
 	}
 
 	#[test]
-	fn splice_in_wallet_spend_keeps_change() {
-		// We pay for 597 WU of the splice transaction, plus 271 WU per input: 868 WU, or 868 sats
-		// at 1,000 sat/kW. The change pays another 124 WU for its own output.
-		assert_eq!(splice_in_wallet_spend_sats(100_000, 1, 50_000, 1_000), 50_000 + 868 + 124);
-		// A second input adds its own 271 WU.
-		assert_eq!(splice_in_wallet_spend_sats(100_000, 2, 50_000, 1_000), 50_000 + 1_139 + 124);
-		// 868 WU at 253 sat/kW is 219.604 sats, and 124 WU 31.372 sats, both rounded up.
-		assert_eq!(splice_in_wallet_spend_sats(100_000, 1, 50_000, 253), 50_000 + 220 + 32);
-	}
-
-	#[test]
-	fn splice_in_wallet_spend_drops_change_below_dust() {
-		// With 353 sats left beyond the amount and the fee, there's no change.
-		assert_eq!(splice_in_wallet_spend_sats(100_000, 1, 100_000 - 868 - 353, 1_000), 100_000);
-		// With nothing left, the inputs are spent in full too.
-		assert_eq!(splice_in_wallet_spend_sats(100_000, 1, 100_000 - 868, 1_000), 100_000);
-	}
-
-	#[test]
-	fn splice_in_wallet_spend_drops_change_left_at_dust_after_its_own_fee() {
-		// 478 sats left pays 124 sats for the change output, which leaves the dust limit of 354
-		// sats, so the change is dropped.
-		assert_eq!(splice_in_wallet_spend_sats(100_000, 1, 100_000 - 868 - 478, 1_000), 100_000);
-		// One more sat and the change is kept.
+	fn splice_in_max_wallet_spend_covers_change_kept() {
+		// 598 WU plus 272 WU per input is 870 WU, or 870 sats at 1,000 sat/kW. On top, the change
+		// output's 124 WU and the 546 sat dust limit.
 		assert_eq!(
-			splice_in_wallet_spend_sats(100_000, 1, 100_000 - 868 - 479, 1_000),
-			100_000 - 355
+			splice_in_max_wallet_spend_sats(100_000, 1, 50_000, 1_000),
+			50_000 + 870 + 124 + 546
 		);
+		// A second input adds its own 272 WU.
+		assert_eq!(
+			splice_in_max_wallet_spend_sats(100_000, 2, 50_000, 1_000),
+			50_000 + 1_142 + 124 + 546
+		);
+		// 870 WU at 253 sat/kW is 220.11 sats, and 124 WU 31.372 sats, both rounded up.
+		assert_eq!(
+			splice_in_max_wallet_spend_sats(100_000, 1, 50_000, 253),
+			50_000 + 221 + 32 + 546
+		);
+	}
+
+	#[test]
+	fn splice_in_max_wallet_spend_covers_change_dropped() {
+		// When too little is left for change, the splice may take all of our inputs, but no more.
+		assert_eq!(splice_in_max_wallet_spend_sats(100_000, 1, 99_000, 1_000), 100_000);
+		assert_eq!(splice_in_max_wallet_spend_sats(100_000, 1, 100_000, 1_000), 100_000);
 	}
 }

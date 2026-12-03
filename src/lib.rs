@@ -133,7 +133,7 @@ use error::Error;
 pub use event::Event;
 use event::{EventHandler, EventQueue};
 use fee_estimator::{
-	get_fallback_rate_for_target, splice_fee_rate_per_kw, splice_in_wallet_spend_sats,
+	get_fallback_rate_for_target, splice_fee_rate_per_kw, splice_in_max_wallet_spend_sats,
 	splice_out_fee_sats, ConfirmationTarget, FeeEstimator, OnchainFeeEstimator,
 	MIN_SPLICE_FEE_RATE,
 };
@@ -1219,12 +1219,12 @@ impl Node {
 	///
 	/// The fee for our contribution is paid from the same on-chain funds as the amount, and coin
 	/// selection doesn't keep the anchor reserve aside. As LDK negotiates the splice at exactly
-	/// this feerate, what it takes from our wallet is known before we start it.
+	/// this feerate, the most it takes from our wallet is known before we start it.
 	fn check_funds_for_splice_in(
 		&self, inputs_sats: u64, input_count: usize, splice_amount_sats: u64,
 		funding_feerate_per_kw: u32,
 	) -> Result<(), Error> {
-		let required_funds_sats = splice_in_wallet_spend_sats(
+		let required_funds_sats = splice_in_max_wallet_spend_sats(
 			inputs_sats,
 			input_count,
 			splice_amount_sats,
@@ -1232,7 +1232,7 @@ impl Node {
 		);
 		log_debug!(
 			self.logger,
-			"Splice-in takes {}sats from our on-chain wallet: {} inputs worth {}sats, splicing in {}sats at {} sat/kw",
+			"Splice-in takes at most {}sats from our on-chain wallet: {} inputs worth {}sats, splicing in {}sats at {} sat/kw",
 			required_funds_sats,
 			input_count,
 			inputs_sats,
