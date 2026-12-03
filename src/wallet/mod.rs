@@ -293,7 +293,7 @@ impl Wallet {
 
 		let mut locked_wallet = self.inner.lock().unwrap();
 		let excluded_outpoints = match utxos {
-			None => funding_excluded_outpoints(&locked_wallet, fee_rate),
+			None => funding_excluded_outpoints(&locked_wallet, fee_rate).0,
 			Some(_) => Vec::new(),
 		};
 		let mut psbt = self.build_funding_psbt(
@@ -430,13 +430,12 @@ impl Wallet {
 	///
 	/// The check builds the funding transaction as [`Self::create_funding_transaction`] will, so
 	/// what it takes from our wallet, the amount plus the fee, including any change too small to
-	/// keep, is what the real one takes. What's left of our spendable funds then has to cover the
-	/// anchor reserve of our existing channels, `cur_anchor_reserve_sats`, and of the new one,
-	/// `new_channel_reserve_sats`.
+	/// keep, is what the real one takes. What's left of our spendable funds, other than outputs
+	/// that cost more to spend than they hold, then has to cover the anchor reserve of our existing
+	/// channels, `cur_anchor_reserve_sats`, and of the new one, `new_channel_reserve_sats`.
 	///
 	/// For [`FundingAmount::Max`], it starts from the estimate of `get_max_funding_amount` and
-	/// lowers it by whatever the funding transaction for it
-	/// still lacks, until one fits.
+	/// lowers it by whatever the funding transaction for it still lacks, until one fits.
 	pub(crate) fn check_funds_for_new_channel(
 		&self, amount: FundingAmount, cur_anchor_reserve_sats: u64, new_channel_reserve_sats: u64,
 		fee_rate: FeeRate, utxos: Option<&[OutPoint]>,
@@ -446,10 +445,10 @@ impl Wallet {
 
 		let mut locked_wallet = self.inner.lock().unwrap();
 		// Computed once for the estimate and every attempt below, as it walks the whole wallet.
-		let excluded_outpoints = match utxos {
-			None => funding_excluded_outpoints(&locked_wallet, fee_rate),
-			Some(_) => Vec::new(),
-		};
+		let (excluded_outpoints, uneconomical_spendable_sats) =
+			funding_excluded_outpoints(&locked_wallet, fee_rate);
+		// Given UTXOs are spent as given.
+		let excluded_outpoints = if utxos.is_some() { Vec::new() } else { excluded_outpoints };
 
 		let mut amount_sats = match amount {
 			FundingAmount::Exact { amount_sats } => amount_sats,
@@ -472,7 +471,12 @@ impl Wallet {
 			},
 		};
 
-		let spendable_sats = locked_wallet.balance().trusted_spendable().to_sat();
+		// Outputs that cost more to spend than they hold can't cover the reserve.
+		let spendable_sats = locked_wallet
+			.balance()
+			.trusted_spendable()
+			.to_sat()
+			.saturating_sub(uneconomical_spendable_sats);
 		// What the funding transaction may take from our wallet.
 		let available_sats = spendable_sats.saturating_sub(total_anchor_reserve_sats);
 
@@ -1464,18 +1468,27 @@ const DUST_LIMIT_SATS: u64 = 546;
 /// Returns the outputs we leave out when funding a channel from any of our funds: unconfirmed
 /// ones we didn't create, such as incoming deposits, which our spendable balance leaves out, and
 /// ones that cost more to spend than they hold at `fee_rate`, which coin selection leaves out too.
+///
+/// Also returns the value of the latter that our spendable balance counts, which can't pay for
+/// an anchor channel's fee-bumps at that fee rate either.
 fn funding_excluded_outpoints(
 	locked_wallet: &PersistedWallet<KVStoreWalletPersister>, fee_rate: FeeRate,
-) -> Vec<OutPoint> {
-	locked_wallet
-		.list_unspent()
-		.filter(|utxo| {
-			let untrusted_pending =
-				utxo.keychain == KeychainKind::External && !utxo.chain_position.is_confirmed();
-			untrusted_pending || !is_economical_input(utxo.txout.value, fee_rate)
-		})
-		.map(|utxo| utxo.outpoint)
-		.collect()
+) -> (Vec<OutPoint>, u64) {
+	let mut excluded_outpoints = Vec::new();
+	let mut uneconomical_spendable_sats = 0u64;
+	for utxo in locked_wallet.list_unspent() {
+		let untrusted_pending =
+			utxo.keychain == KeychainKind::External && !utxo.chain_position.is_confirmed();
+		let uneconomical = !is_economical_input(utxo.txout.value, fee_rate);
+		if untrusted_pending || uneconomical {
+			excluded_outpoints.push(utxo.outpoint);
+		}
+		if uneconomical && !untrusted_pending {
+			uneconomical_spendable_sats =
+				uneconomical_spendable_sats.saturating_add(utxo.txout.value.to_sat());
+		}
+	}
+	(excluded_outpoints, uneconomical_spendable_sats)
 }
 
 /// Returns whether an output of ours holding `value` is worth more than spending it costs at
