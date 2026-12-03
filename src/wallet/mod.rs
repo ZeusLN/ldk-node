@@ -291,6 +291,10 @@ impl Wallet {
 		};
 
 		let mut locked_wallet = self.inner.lock().unwrap();
+		let excluded_outpoints = match utxos {
+			None => funding_excluded_outpoints(&locked_wallet, fee_rate),
+			Some(_) => Vec::new(),
+		};
 		let mut psbt = self.build_funding_psbt(
 			&mut locked_wallet,
 			output_script,
@@ -298,6 +302,7 @@ impl Wallet {
 			fee_rate,
 			locktime,
 			utxos.as_deref(),
+			&excluded_outpoints,
 			false,
 		)?;
 		log_trace!(self.logger, "Created funding PSBT: {:?}", psbt);
@@ -334,14 +339,13 @@ impl Wallet {
 	/// [`Self::check_funds_for_new_channel`] checks the actual one.
 	///
 	/// If `utxos` is given, the transaction spends exactly those, as a funding transaction built
-	/// from them does. Otherwise it may spend any of our outputs, except those that cost more to
-	/// spend than they hold, which coin selection leaves out too, and unconfirmed ones we didn't
-	/// create, such as incoming deposits, which our spendable balance leaves out.
-	pub(crate) fn get_max_funding_amount(
-		&self, cur_anchor_reserve_sats: u64, fee_rate: FeeRate, utxos: Option<&[OutPoint]>,
+	/// from them does. Otherwise it may spend any of our outputs except `excluded_outpoints`, see
+	/// [`funding_excluded_outpoints`].
+	fn get_max_funding_amount(
+		&self, locked_wallet: &mut PersistedWallet<KVStoreWalletPersister>,
+		cur_anchor_reserve_sats: u64, fee_rate: FeeRate, utxos: Option<&[OutPoint]>,
+		excluded_outpoints: &[OutPoint],
 	) -> Result<u64, Error> {
-		let mut locked_wallet = self.inner.lock().unwrap();
-
 		let balance = locked_wallet.balance();
 		let spendable_amount_sats =
 			self.get_balances_inner(balance, cur_anchor_reserve_sats).map(|(_, s)| s).unwrap_or(0);
@@ -361,8 +365,6 @@ impl Wallet {
 			(None, cur_anchor_reserve_sats)
 		};
 
-		let excluded_outpoints = funding_excluded_outpoints(&locked_wallet, fee_rate);
-
 		// Use a dummy P2WSH script (34 bytes) to match the size of a real funding output.
 		let dummy_p2wsh_script = ScriptBuf::new().to_p2wsh();
 
@@ -377,7 +379,7 @@ impl Wallet {
 				tx_builder.manually_selected_only();
 			},
 			None => {
-				tx_builder.drain_wallet().unspendable(excluded_outpoints);
+				tx_builder.drain_wallet().unspendable(excluded_outpoints.to_vec());
 			},
 		}
 		if let Some(address_info) = anchor_address {
@@ -431,8 +433,8 @@ impl Wallet {
 	/// anchor reserve of our existing channels, `cur_anchor_reserve_sats`, and of the new one,
 	/// `new_channel_reserve_sats`.
 	///
-	/// For [`FundingAmount::Max`], it starts from the estimate of
-	/// [`Self::get_max_funding_amount`] and lowers it by whatever the funding transaction for it
+	/// For [`FundingAmount::Max`], it starts from the estimate of `get_max_funding_amount` and
+	/// lowers it by whatever the funding transaction for it
 	/// still lacks, until one fits.
 	pub(crate) fn check_funds_for_new_channel(
 		&self, amount: FundingAmount, cur_anchor_reserve_sats: u64, new_channel_reserve_sats: u64,
@@ -441,16 +443,34 @@ impl Wallet {
 		let total_anchor_reserve_sats =
 			cur_anchor_reserve_sats.saturating_add(new_channel_reserve_sats);
 
+		let mut locked_wallet = self.inner.lock().unwrap();
+		// Computed once for the estimate and every attempt below, as it walks the whole wallet.
+		let excluded_outpoints = match utxos {
+			None => funding_excluded_outpoints(&locked_wallet, fee_rate),
+			Some(_) => Vec::new(),
+		};
+
 		let mut amount_sats = match amount {
 			FundingAmount::Exact { amount_sats } => amount_sats,
 			// From given UTXOs, the most they fund. The rest of our funds may keep the reserve.
 			FundingAmount::Max => match utxos {
-				None => self.get_max_funding_amount(total_anchor_reserve_sats, fee_rate, None)?,
-				Some(utxos) => self.get_max_funding_amount(0, fee_rate, Some(utxos))?,
+				None => self.get_max_funding_amount(
+					&mut locked_wallet,
+					total_anchor_reserve_sats,
+					fee_rate,
+					None,
+					&excluded_outpoints,
+				)?,
+				Some(utxos) => self.get_max_funding_amount(
+					&mut locked_wallet,
+					0,
+					fee_rate,
+					Some(utxos),
+					&excluded_outpoints,
+				)?,
 			},
 		};
 
-		let mut locked_wallet = self.inner.lock().unwrap();
 		let spendable_sats = locked_wallet.balance().trusted_spendable().to_sat();
 		// What the funding transaction may take from our wallet.
 		let available_sats = spendable_sats.saturating_sub(total_anchor_reserve_sats);
@@ -477,6 +497,7 @@ impl Wallet {
 				fee_rate,
 				LockTime::ZERO,
 				utxos,
+				&excluded_outpoints,
 				true,
 			) {
 				Ok(psbt) => psbt,
@@ -526,21 +547,16 @@ impl Wallet {
 	}
 
 	/// Builds a transaction funding a channel with `amount` to `output_script` at `fee_rate`, from
-	/// exactly `utxos` if given, or else from any of our funds except those
-	/// [`funding_excluded_outpoints`] leaves out.
+	/// exactly `utxos` if given, or else from any of our funds except `excluded_outpoints`, see
+	/// [`funding_excluded_outpoints`].
 	///
 	/// With `dry_run`, change goes to a dummy script of the size of ours rather than to our next
 	/// change address, which building would otherwise reveal and mark used.
 	fn build_funding_psbt(
 		&self, locked_wallet: &mut PersistedWallet<KVStoreWalletPersister>,
 		output_script: ScriptBuf, amount: Amount, fee_rate: FeeRate, locktime: LockTime,
-		utxos: Option<&[OutPoint]>, dry_run: bool,
+		utxos: Option<&[OutPoint]>, excluded_outpoints: &[OutPoint], dry_run: bool,
 	) -> Result<Psbt, Error> {
-		let excluded_outpoints = match utxos {
-			None => funding_excluded_outpoints(locked_wallet, fee_rate),
-			Some(_) => Vec::new(),
-		};
-
 		let mut tx_builder = locked_wallet.build_tx();
 		tx_builder.add_recipient(output_script, amount).fee_rate(fee_rate).nlocktime(locktime);
 		match utxos {
@@ -552,7 +568,7 @@ impl Wallet {
 				tx_builder.manually_selected_only();
 			},
 			None => {
-				tx_builder.unspendable(excluded_outpoints);
+				tx_builder.unspendable(excluded_outpoints.to_vec());
 			},
 		}
 		if dry_run {
