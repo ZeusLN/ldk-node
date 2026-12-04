@@ -16,7 +16,7 @@ use bdk_chain::spk_client::{FullScanRequest, SyncRequest};
 use bdk_wallet::descriptor::ExtendedDescriptor;
 #[allow(deprecated)]
 use bdk_wallet::SignOptions;
-use bdk_wallet::{Balance, KeychainKind, PersistedWallet, Update};
+use bdk_wallet::{Balance, KeychainKind, LocalOutput, PersistedWallet, Update};
 use bitcoin::address::NetworkUnchecked;
 use bitcoin::blockdata::constants::WITNESS_SCALE_FACTOR;
 use bitcoin::blockdata::locktime::absolute::LockTime;
@@ -298,8 +298,8 @@ impl Wallet {
 					let fee_rate = funding.map(|f| f.fee_rate).unwrap_or_else(|| {
 						self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding)
 					});
-					let mut excluded_outpoints =
-						funding_excluded_outpoints(&locked_wallet, fee_rate).0;
+					let unspent: Vec<LocalOutput> = locked_wallet.list_unspent().collect();
+					let mut excluded_outpoints = funding_excluded_outpoints(&unspent, fee_rate);
 					excluded_outpoints.extend(held_funding_inputs(&locked_fundings).0);
 					(fee_rate, None, excluded_outpoints)
 				},
@@ -477,7 +477,9 @@ impl Wallet {
 
 		let mut locked_wallet = self.inner.lock().unwrap();
 		let mut locked_fundings = self.pending_fundings.lock().unwrap();
-		prune_spent_fundings(&locked_wallet, &mut locked_fundings);
+		// Read once: every check below works on our unspent outputs.
+		let unspent: Vec<LocalOutput> = locked_wallet.list_unspent().collect();
+		prune_spent_fundings(&unspent, &mut locked_fundings);
 		let (held_inputs, held_spend_sats) = held_funding_inputs(&locked_fundings);
 		if let Some(utxos) = utxos {
 			if let Some(held) = utxos.iter().find(|utxo| held_inputs.contains(utxo)) {
@@ -490,14 +492,15 @@ impl Wallet {
 			}
 		}
 
-		// Computed once for the estimate and every attempt below, as it walks the whole wallet.
-		let (excluded_outpoints, uneconomical_spendable_sats) =
-			funding_excluded_outpoints(&locked_wallet, fee_rate);
-		// Given UTXOs are spent as given.
+		// Given UTXOs are spent as given, so nothing is left out of them.
 		let excluded_outpoints = match utxos {
 			Some(_) => Vec::new(),
-			None => excluded_outpoints.into_iter().chain(held_inputs).collect(),
+			None => funding_excluded_outpoints(&unspent, fee_rate)
+				.into_iter()
+				.chain(held_inputs)
+				.collect(),
 		};
+		let uneconomical_spendable_sats = uneconomical_spendable_sats(&unspent, fee_rate);
 
 		let mut amount_sats = match amount {
 			FundingAmount::Exact { amount_sats } => amount_sats,
@@ -530,7 +533,7 @@ impl Wallet {
 			None => spendable_sats.saturating_sub(total_anchor_reserve_sats),
 			Some(utxos) => {
 				let (given_sats, given_spendable_sats) =
-					given_utxos_sats(&locked_wallet, utxos, fee_rate);
+					given_utxos_sats(&unspent, utxos, fee_rate);
 				spendable_sats
 					.saturating_sub(given_spendable_sats)
 					.saturating_add(given_sats)
@@ -836,8 +839,11 @@ impl Wallet {
 					let reserve_sats = match utxos {
 						None => cur_anchor_reserve_sats,
 						Some(ref selected_utxos) => {
-							let rest_sats = trusted_spendable_sats
-								.saturating_sub(trusted_utxos_sats(&locked_wallet, selected_utxos));
+							let rest_sats =
+								trusted_spendable_sats.saturating_sub(trusted_utxos_sats(
+									&locked_wallet.list_unspent().collect::<Vec<_>>(),
+									selected_utxos,
+								));
 							cur_anchor_reserve_sats.saturating_sub(rest_sats)
 						},
 					};
@@ -1560,60 +1566,57 @@ impl ChangeDestinationSource for WalletKeysManager {
 	}
 }
 
-/// Returns the outputs we leave out when funding a channel from any of our funds: unconfirmed
-/// ones we didn't create, such as incoming deposits, which our spendable balance leaves out, and
-/// ones that cost more to spend than they hold at `fee_rate`, which coin selection leaves out too.
-///
-/// Also returns the value of the latter that our spendable balance counts, which can't pay for
-/// an anchor channel's fee-bumps at that fee rate either.
-fn funding_excluded_outpoints(
-	locked_wallet: &PersistedWallet<KVStoreWalletPersister>, fee_rate: FeeRate,
-) -> (Vec<OutPoint>, u64) {
-	let mut excluded_outpoints = Vec::new();
-	let mut uneconomical_spendable_sats = 0u64;
-	for utxo in locked_wallet.list_unspent() {
-		let untrusted_pending =
-			utxo.keychain == KeychainKind::External && !utxo.chain_position.is_confirmed();
-		let uneconomical = !is_economical_input(utxo.txout.value, fee_rate);
-		if untrusted_pending || uneconomical {
-			excluded_outpoints.push(utxo.outpoint);
-		}
-		if uneconomical && !untrusted_pending {
-			uneconomical_spendable_sats =
-				uneconomical_spendable_sats.saturating_add(utxo.txout.value.to_sat());
-		}
-	}
-	(excluded_outpoints, uneconomical_spendable_sats)
+/// Returns whether `utxo` is an unconfirmed output we didn't create, such as an incoming deposit,
+/// which our spendable balance leaves out.
+fn is_untrusted_pending(utxo: &LocalOutput) -> bool {
+	utxo.keychain == KeychainKind::External && !utxo.chain_position.is_confirmed()
+}
+
+/// Returns the outputs among `unspent` we leave out when funding a channel from any of our funds:
+/// unconfirmed ones we didn't create, which our spendable balance leaves out, and ones that cost
+/// more to spend than they hold at `fee_rate`, which coin selection leaves out too.
+fn funding_excluded_outpoints(unspent: &[LocalOutput], fee_rate: FeeRate) -> Vec<OutPoint> {
+	unspent
+		.iter()
+		.filter(|utxo| {
+			is_untrusted_pending(utxo) || !is_economical_input(utxo.txout.value, fee_rate)
+		})
+		.map(|utxo| utxo.outpoint)
+		.collect()
+}
+
+/// Returns what the outputs among `unspent` that cost more to spend than they hold at `fee_rate`
+/// add to our spendable balance. They can't pay for an anchor channel's fee-bumps at that fee rate.
+fn uneconomical_spendable_sats(unspent: &[LocalOutput], fee_rate: FeeRate) -> u64 {
+	unspent
+		.iter()
+		.filter(|utxo| {
+			!is_untrusted_pending(utxo) && !is_economical_input(utxo.txout.value, fee_rate)
+		})
+		.fold(0u64, |sum, utxo| sum.saturating_add(utxo.txout.value.to_sat()))
 }
 
 /// Returns what the given `utxos` hold that our spendable balance counts: all but unconfirmed
 /// deposits.
-fn trusted_utxos_sats(
-	locked_wallet: &PersistedWallet<KVStoreWalletPersister>, utxos: &[OutPoint],
-) -> u64 {
-	locked_wallet
-		.list_unspent()
-		.filter(|utxo| utxos.contains(&utxo.outpoint))
-		.filter(|utxo| {
-			utxo.keychain == KeychainKind::Internal || utxo.chain_position.is_confirmed()
-		})
+fn trusted_utxos_sats(unspent: &[LocalOutput], utxos: &[OutPoint]) -> u64 {
+	let utxos: HashSet<&OutPoint> = utxos.iter().collect();
+	unspent
+		.iter()
+		.filter(|utxo| utxos.contains(&utxo.outpoint) && !is_untrusted_pending(utxo))
 		.fold(0u64, |sum, utxo| sum.saturating_add(utxo.txout.value.to_sat()))
 }
 
 /// Returns what the given `utxos` hold, and the part of it our spendable funds for a funding
 /// transaction at `fee_rate` count: outputs that aren't unconfirmed deposits and that are worth
 /// more than spending them costs.
-fn given_utxos_sats(
-	locked_wallet: &PersistedWallet<KVStoreWalletPersister>, utxos: &[OutPoint], fee_rate: FeeRate,
-) -> (u64, u64) {
+fn given_utxos_sats(unspent: &[LocalOutput], utxos: &[OutPoint], fee_rate: FeeRate) -> (u64, u64) {
+	let utxos: HashSet<&OutPoint> = utxos.iter().collect();
 	let mut given_sats = 0u64;
 	let mut given_spendable_sats = 0u64;
-	for utxo in locked_wallet.list_unspent().filter(|utxo| utxos.contains(&utxo.outpoint)) {
+	for utxo in unspent.iter().filter(|utxo| utxos.contains(&utxo.outpoint)) {
 		let value_sats = utxo.txout.value.to_sat();
 		given_sats = given_sats.saturating_add(value_sats);
-		let untrusted_pending =
-			utxo.keychain == KeychainKind::External && !utxo.chain_position.is_confirmed();
-		if !untrusted_pending && is_economical_input(utxo.txout.value, fee_rate) {
+		if !is_untrusted_pending(utxo) && is_economical_input(utxo.txout.value, fee_rate) {
 			given_spendable_sats = given_spendable_sats.saturating_add(value_sats);
 		}
 	}
@@ -1629,12 +1632,8 @@ fn dry_run_change_script() -> ScriptBuf {
 /// Drops the pending fundings whose inputs our wallet no longer holds unspent: their funding
 /// transaction is in our wallet now, so our balance already counts what it takes, or the inputs
 /// were spent otherwise and that funding can't be built anymore.
-fn prune_spent_fundings(
-	locked_wallet: &PersistedWallet<KVStoreWalletPersister>,
-	fundings: &mut HashMap<u128, PendingFunding>,
-) {
-	let unspent: HashSet<OutPoint> =
-		locked_wallet.list_unspent().map(|utxo| utxo.outpoint).collect();
+fn prune_spent_fundings(unspent: &[LocalOutput], fundings: &mut HashMap<u128, PendingFunding>) {
+	let unspent: HashSet<&OutPoint> = unspent.iter().map(|utxo| &utxo.outpoint).collect();
 	fundings.retain(|_, funding| {
 		funding.utxos.as_ref().map_or(true, |utxos| utxos.iter().all(|utxo| unspent.contains(utxo)))
 	});
