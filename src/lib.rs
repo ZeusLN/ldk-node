@@ -135,7 +135,7 @@ use event::{EventHandler, EventQueue};
 use fee_estimator::{
 	get_fallback_rate_for_target, splice_fee_rate_per_kw, splice_in_max_wallet_spend_sats,
 	splice_out_fee_sats, ConfirmationTarget, FeeEstimator, OnchainFeeEstimator,
-	MIN_SPLICE_FEE_RATE,
+	EMPTY_SCRIPT_SIG_WEIGHT, MIN_SPLICE_FEE_RATE,
 };
 #[cfg(feature = "uniffi")]
 use ffi::*;
@@ -1508,9 +1508,6 @@ impl Node {
 		if let Some(channel_details) =
 			open_channels.iter().find(|c| c.user_channel_id == user_channel_id.0)
 		{
-			const EMPTY_SCRIPT_SIG_WEIGHT: u64 =
-				1 /* empty script_sig */ * bitcoin::constants::WITNESS_SCALE_FACTOR as u64;
-
 			let funding_txo = channel_details.funding_txo.ok_or_else(|| {
 				log_error!(self.logger, "Failed to splice channel: channel not yet ready",);
 				Error::ChannelSplicingFailed

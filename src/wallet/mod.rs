@@ -49,7 +49,7 @@ use persist::KVStoreWalletPersister;
 
 use crate::config::Config;
 use crate::fee_estimator::{
-	ConfirmationTarget, FeeEstimator, OnchainFeeEstimator, P2WPKH_INPUT_WEIGHT,
+	ConfirmationTarget, FeeEstimator, OnchainFeeEstimator, DUST_LIMIT_SATS, P2WPKH_INPUT_WEIGHT,
 	P2WPKH_OUTPUT_WEIGHT,
 };
 use crate::logger::{log_debug, log_error, log_info, log_trace, LdkLogger, Logger};
@@ -1565,9 +1565,6 @@ impl ChangeDestinationSource for WalletKeysManager {
 		})
 	}
 }
-
-/// The smallest output we create: the dust limit for any script type.
-const DUST_LIMIT_SATS: u64 = 546;
 
 /// Returns the outputs we leave out when funding a channel from any of our funds: unconfirmed
 /// ones we didn't create, such as incoming deposits, which our spendable balance leaves out, and

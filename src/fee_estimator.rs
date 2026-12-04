@@ -166,9 +166,12 @@ pub(crate) const P2WPKH_INPUT_WEIGHT: u64 =
 /// The weight of a P2WPKH output: value, script length and script.
 pub(crate) const P2WPKH_OUTPUT_WEIGHT: u64 = (8 + 1 + 22) * WITNESS_SCALE_FACTOR as u64;
 
-/// The largest dust limit of a standard output, 546 sats for P2PKH. LDK drops change it would
-/// leave below its own dust limit, which can't be more than this.
-const MAX_DUST_LIMIT_SATS: u64 = 546;
+/// The largest dust limit of a standard output, 546 sats for P2PKH: the smallest output we
+/// create, and the most change LDK drops as too small to keep, below its own dust limit.
+pub(crate) const DUST_LIMIT_SATS: u64 = 546;
+
+/// The weight of an input's empty script_sig: its length byte, a non-witness byte.
+pub(crate) const EMPTY_SCRIPT_SIG_WEIGHT: u64 = WITNESS_SCALE_FACTOR as u64;
 
 /// The weight of a splice transaction we pay for as its initiator, besides our own inputs and
 /// outputs, as LDK counts it: its common fields, the input spending the current funding output and
@@ -179,8 +182,10 @@ const SPLICE_INITIATOR_WEIGHT: u64 = {
 	// Outpoint, sequence and an empty script_sig, plus the 2-of-2 multisig witness. LDK grinds our
 	// signature to low R (its `grind_signatures` feature, on by default and in our build), so
 	// `estimate_v2_funding_transaction_fee` counts the witness 1 WU smaller, and so do we.
-	const FUNDING_INPUT_WEIGHT: u64 =
-		(32 + 4 + 4 + 1) * WITNESS_SCALE_FACTOR as u64 + FUNDING_TRANSACTION_WITNESS_WEIGHT - 1;
+	const FUNDING_INPUT_WEIGHT: u64 = (32 + 4 + 4) * WITNESS_SCALE_FACTOR as u64
+		+ EMPTY_SCRIPT_SIG_WEIGHT
+		+ FUNDING_TRANSACTION_WITNESS_WEIGHT
+		- 1;
 	// Value, script length and a P2WSH script.
 	const FUNDING_OUTPUT_WEIGHT: u64 = (8 + 1 + 34) * WITNESS_SCALE_FACTOR as u64;
 
@@ -212,7 +217,7 @@ pub(crate) fn splice_out_fee_sats(output: &TxOut, fee_rate_per_kw: u32) -> u64 {
 /// the initiator, we pay for the transaction's common fields, the input spending the current
 /// funding output, the new funding output and our inputs, counted here with our signatures at
 /// their largest size. Change that LDK keeps pays for its own output, and change it drops as too
-/// small to keep is at most [`MAX_DUST_LIMIT_SATS`]. So the splice takes at most the amount, that
+/// small to keep is at most [`DUST_LIMIT_SATS`]. So the splice takes at most the amount, that
 /// fee, the change output's fee and that dust limit, and never more than our inputs.
 pub(crate) fn splice_in_max_wallet_spend_sats(
 	inputs_sats: u64, input_count: usize, splice_amount_sats: u64, fee_rate_per_kw: u32,
@@ -221,7 +226,7 @@ pub(crate) fn splice_in_max_wallet_spend_sats(
 	splice_amount_sats
 		.saturating_add(fee_for_weight(fee_rate_per_kw, weight))
 		.saturating_add(fee_for_weight(fee_rate_per_kw, P2WPKH_OUTPUT_WEIGHT))
-		.saturating_add(MAX_DUST_LIMIT_SATS)
+		.saturating_add(DUST_LIMIT_SATS)
 		.min(inputs_sats)
 }
 
