@@ -3553,16 +3553,16 @@ async fn lsps2_service_funding_fee_does_not_spend_anchor_reserve() {
 		.unwrap();
 	payer_node.bolt11_payment().send(&jit_invoice, None, None).unwrap();
 
-	// The check for the channel amount plus the anchor reserves passes, but the one counting the
-	// funding fee doesn't, so the service doesn't open the channel.
+	// The service's funds cover the channel amount plus the anchor reserves, so the funding
+	// transaction can be built, but its fee would have to come out of the reserves, so the service
+	// doesn't open the channel.
 	assert!(
-		service_logs
-			.wait_for("Unable to create channel due to insufficient funds. Requested:")
-			.await,
-		"the service didn't refuse to open the channel"
+		service_logs.wait_for("with the funding fee at").await,
+		"the service didn't refuse to open the channel over the funding fee"
 	);
 	assert!(
-		!service_logs.contains("Unable to create channel due to insufficient funds. Available:")
+		!service_logs.contains("can't fund at"),
+		"the service couldn't build the funding transaction at all"
 	);
 	assert!(service_node
 		.list_channels()
