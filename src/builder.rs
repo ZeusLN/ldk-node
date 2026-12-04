@@ -1716,6 +1716,7 @@ fn build_with_store_internal(
 				Arc::clone(&keys_manager),
 				Arc::clone(&chain_source),
 				Arc::clone(&tx_broadcaster),
+				Arc::clone(&fee_estimator),
 				Arc::clone(&kv_store),
 				Arc::clone(&config),
 				Arc::clone(&logger),
@@ -1915,8 +1916,6 @@ fn build_with_store_internal(
 		node_metrics,
 		om_mailbox,
 		async_payments_role,
-		pending_funding_utxos: Arc::new(Mutex::new(std::collections::HashMap::new())),
-		pending_fund_max: Arc::new(Mutex::new(std::collections::HashSet::new())),
 	})
 }
 

@@ -108,7 +108,6 @@ mod tx_broadcaster;
 mod types;
 mod wallet;
 
-use std::collections::HashMap;
 use std::default::Default;
 use std::net::ToSocketAddrs;
 use std::sync::{Arc, Mutex, RwLock};
@@ -133,9 +132,14 @@ pub use error::Error as NodeError;
 use error::Error;
 pub use event::Event;
 use event::{EventHandler, EventQueue};
-use fee_estimator::{ConfirmationTarget, FeeEstimator, OnchainFeeEstimator};
+use fee_estimator::{
+	get_fallback_rate_for_target, splice_fee_rate_per_kw, splice_in_max_wallet_spend_sats,
+	splice_out_fee_sats, ConfirmationTarget, FeeEstimator, OnchainFeeEstimator,
+	EMPTY_SCRIPT_SIG_WEIGHT, MIN_SPLICE_FEE_RATE,
+};
 #[cfg(feature = "uniffi")]
 use ffi::*;
+use ffi::{maybe_map_fee_rate_opt, FfiFeeRate};
 use gossip::GossipSource;
 use graph::NetworkGraph;
 use io::utils::write_node_metrics;
@@ -150,6 +154,7 @@ use lightning::ln::msgs::SocketAddress;
 use lightning::routing::gossip::NodeAlias;
 use lightning::util::persist::KVStoreSync;
 use lightning_background_processor::process_events_async;
+use lightning_types::features::InitFeatures;
 use liquidity::{LSPS1Liquidity, LSPS7Liquidity, LiquiditySource};
 use logger::{log_debug, log_error, log_info, log_trace, LdkLogger, Logger};
 use payment::asynchronous::om_mailbox::OnionMessageMailbox;
@@ -213,8 +218,6 @@ pub struct Node {
 	node_metrics: Arc<RwLock<NodeMetrics>>,
 	om_mailbox: Option<Arc<OnionMessageMailbox>>,
 	async_payments_role: Option<AsyncPaymentsRole>,
-	pending_funding_utxos: Arc<Mutex<HashMap<u128, Vec<OutPoint>>>>,
-	pending_fund_max: Arc<Mutex<std::collections::HashSet<u128>>>,
 }
 
 impl Node {
@@ -567,8 +570,6 @@ impl Node {
 			Arc::clone(&self.runtime),
 			Arc::clone(&self.logger),
 			Arc::clone(&self.config),
-			Arc::clone(&self.pending_funding_utxos),
-			Arc::clone(&self.pending_fund_max),
 		));
 
 		// Setup background processing
@@ -1108,9 +1109,9 @@ impl Node {
 	}
 
 	fn open_channel_inner(
-		&self, node_id: PublicKey, address: SocketAddress, channel_amount_sats: u64,
+		&self, node_id: PublicKey, address: SocketAddress, channel_amount: FundingAmount,
 		push_to_counterparty_msat: Option<u64>, channel_config: Option<ChannelConfig>,
-		announce_for_forwarding: bool,
+		announce_for_forwarding: bool, utxos: Option<Vec<OutPoint>>,
 	) -> Result<UserChannelId, Error> {
 		if !*self.is_running.read().unwrap() {
 			return Err(Error::NotRunning);
@@ -1128,8 +1129,42 @@ impl Node {
 			con_cm.connect_peer_if_necessary(con_node_id, con_addr).await
 		})?;
 
-		// Check funds availability after connection (includes anchor reserve calculation)
-		self.check_sufficient_onchain_funds(channel_amount_sats, &node_id, true)?;
+		// The amount and the funds are checked at this fee rate, and the funding transaction is built
+		// at it once the channel is negotiated.
+		let funding_fee_rate =
+			self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
+
+		let init_features = self
+			.peer_manager
+			.peer_by_node_id(&node_id)
+			.ok_or(Error::ConnectionFailed)?
+			.init_features;
+		let cur_anchor_reserve_sats =
+			total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
+		let new_channel_reserve_sats =
+			new_channel_anchor_reserve_sats(&self.config, &init_features, &node_id);
+
+		let user_channel_id: u128 = rand::rng().random();
+
+		// Check funds availability after connection (includes anchor reserve and funding fee
+		// calculation), and set the inputs aside for the funding transaction. Funding with all of
+		// our funds still retains the anchor reserve, which we need to fee-bump our anchor
+		// channels' transactions on force-close.
+		let channel_amount_sats = self.wallet.reserve_funds_for_new_channel(
+			user_channel_id,
+			channel_amount,
+			cur_anchor_reserve_sats,
+			new_channel_reserve_sats,
+			funding_fee_rate,
+			utxos.as_deref(),
+		)?;
+		if let FundingAmount::Max = channel_amount {
+			log_info!(
+				self.logger,
+				"Estimated max channel funding amount: {}sats",
+				channel_amount_sats
+			);
+		}
 
 		let mut user_config = default_user_config(&self.config);
 		user_config.channel_handshake_config.announce_for_forwarding = announce_for_forwarding;
@@ -1144,7 +1179,6 @@ impl Node {
 		}
 
 		let push_msat = push_to_counterparty_msat.unwrap_or(0);
-		let user_channel_id: u128 = rand::rng().random();
 
 		match self.channel_manager.create_channel(
 			peer_info.node_id,
@@ -1160,64 +1194,65 @@ impl Node {
 					"Initiated channel creation with peer {}. ",
 					peer_info.node_id
 				);
-				self.peer_store.add_peer(peer_info)?;
+				// The channel is being created either way, so failing here would have a caller
+				// that retries open a second one. We just won't reconnect to the peer on restart.
+				if let Err(e) = self.peer_store.add_peer(peer_info) {
+					log_error!(self.logger, "Failed to persist peer {}: {}", node_id, e);
+				}
 				Ok(UserChannelId(user_channel_id))
 			},
 			Err(e) => {
 				log_error!(self.logger, "Failed to initiate channel creation: {:?}", e);
+				self.wallet.remove_pending_funding(user_channel_id);
 				Err(Error::ChannelCreationFailed { message: format!("{:?}", e) })
 			},
 		}
 	}
 
-	fn check_sufficient_onchain_funds(
-		&self, amount_sats: u64, peer_node_id: &PublicKey, for_new_channel: bool,
+	/// Checks that a splice-in of `splice_amount_sats` at `funding_feerate_per_kw`, spending the
+	/// `input_count` inputs coin selection picked, worth `inputs_sats`, leaves the anchor reserve
+	/// of our confirmed funds, the only ones a splice spends. Outputs that cost more to spend than
+	/// they hold at that feerate don't count toward it, as for channel opens. Fails with
+	/// [`Error::InsufficientFunds`] otherwise.
+	///
+	/// The fee for our contribution is paid from the same on-chain funds as the amount, and coin
+	/// selection doesn't keep the anchor reserve aside. As LDK negotiates the splice at exactly
+	/// this feerate, the most it takes from our wallet is known before we start it.
+	fn check_funds_for_splice_in(
+		&self, inputs_sats: u64, input_count: usize, splice_amount_sats: u64,
+		funding_feerate_per_kw: u32,
 	) -> Result<(), Error> {
-		let action_str = if for_new_channel { "create channel" } else { "splice-in" };
+		let required_funds_sats = splice_in_max_wallet_spend_sats(
+			inputs_sats,
+			input_count,
+			splice_amount_sats,
+			funding_feerate_per_kw,
+		);
+		log_debug!(
+			self.logger,
+			"Splice-in takes at most {}sats from our on-chain wallet: {} inputs worth {}sats, splicing in {}sats at {} sat/kw",
+			required_funds_sats,
+			input_count,
+			inputs_sats,
+			splice_amount_sats,
+			funding_feerate_per_kw,
+		);
 		let cur_anchor_reserve_sats =
 			total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
-		let spendable_amount_sats =
-			self.wallet.get_spendable_amount_sats(cur_anchor_reserve_sats).unwrap_or(0);
-
-		if spendable_amount_sats < amount_sats {
+		let fee_rate = bitcoin::FeeRate::from_sat_per_kwu(u64::from(funding_feerate_per_kw));
+		let available_funds_sats = self
+			.wallet
+			.get_economical_confirmed_amount_sats(fee_rate)
+			.saturating_sub(cur_anchor_reserve_sats);
+		if required_funds_sats > available_funds_sats {
 			log_error!(
 				self.logger,
-				"Unable to {} due to insufficient funds. Available: {}sats, Required: {}sats",
-				action_str,
-				spendable_amount_sats,
-				amount_sats
+				"Unable to splice-in due to insufficient funds. Available: {}sats, Required: {}sats (including fees)",
+				available_funds_sats,
+				required_funds_sats,
 			);
 			return Err(Error::InsufficientFunds);
 		}
-
-		if for_new_channel {
-			// Fail if we have less than the channel value + anchor reserve available (if
-			// applicable).
-			let init_features = self
-				.peer_manager
-				.peer_by_node_id(peer_node_id)
-				.ok_or(Error::ConnectionFailed)?
-				.init_features;
-			let required_funds_sats = amount_sats
-				+ self.config.anchor_channels_config.as_ref().map_or(0, |c| {
-					if init_features.supports_anchors_zero_fee_htlc_tx()
-						&& !c.trusted_peers_no_reserve.contains(peer_node_id)
-					{
-						c.per_channel_reserve_sats
-					} else {
-						0
-					}
-				});
-
-			if spendable_amount_sats < required_funds_sats {
-				log_error!(self.logger,
-					"Unable to create channel due to insufficient funds. Available: {}sats, Required: {}sats",
-					spendable_amount_sats, required_funds_sats
-				);
-				return Err(Error::InsufficientFunds);
-			}
-		}
-
 		Ok(())
 	}
 
@@ -1235,6 +1270,11 @@ impl Node {
 	/// [`AnchorChannelsConfig::per_channel_reserve_sats`] is available and will be retained before
 	/// opening the channel.
 	///
+	/// As the funding transaction's fee is paid from the same on-chain funds, `channel_amount_sats`
+	/// can be at most what funding the channel with all of them would add at our fee estimate for
+	/// channel funding, while retaining the anchor reserve. Otherwise, this fails with
+	/// [`Error::InsufficientFunds`].
+	///
 	/// Returns a [`UserChannelId`] allowing to locally keep track of the channel.
 	///
 	/// [`AnchorChannelsConfig::per_channel_reserve_sats`]: crate::config::AnchorChannelsConfig::per_channel_reserve_sats
@@ -1245,10 +1285,11 @@ impl Node {
 		self.open_channel_inner(
 			node_id,
 			address,
-			channel_amount_sats,
+			FundingAmount::Exact { amount_sats: channel_amount_sats },
 			push_to_counterparty_msat,
 			channel_config,
 			false,
+			None,
 		)
 	}
 
@@ -1270,6 +1311,11 @@ impl Node {
 	/// [`AnchorChannelsConfig::per_channel_reserve_sats`] is available and will be retained before
 	/// opening the channel.
 	///
+	/// As the funding transaction's fee is paid from the same on-chain funds, `channel_amount_sats`
+	/// can be at most what funding the channel with all of them would add at our fee estimate for
+	/// channel funding, while retaining the anchor reserve. Otherwise, this fails with
+	/// [`Error::InsufficientFunds`].
+	///
 	/// Returns a [`UserChannelId`] allowing to locally keep track of the channel.
 	///
 	/// [`AnchorChannelsConfig::per_channel_reserve_sats`]: crate::config::AnchorChannelsConfig::per_channel_reserve_sats
@@ -1287,34 +1333,44 @@ impl Node {
 		self.open_channel_inner(
 			node_id,
 			address,
-			channel_amount_sats,
+			FundingAmount::Exact { amount_sats: channel_amount_sats },
 			push_to_counterparty_msat,
 			channel_config,
 			true,
+			None,
 		)
 	}
 
 	/// Connect to a node and open a new unannounced channel using only the specified UTXOs
 	/// for the funding transaction.
+	///
+	/// As the funding transaction's fee is paid from the same UTXOs, `channel_amount_sats` can be at
+	/// most what funding the channel with all of them would add at our fee estimate for channel
+	/// funding. It also can't exceed what funding it with all of our on-chain funds would add while
+	/// retaining the anchor reserve. Otherwise, this fails with [`Error::InsufficientFunds`].
 	pub fn open_channel_with_utxos(
 		&self, node_id: PublicKey, address: SocketAddress, channel_amount_sats: u64,
 		push_to_counterparty_msat: Option<u64>, channel_config: Option<ChannelConfig>,
 		utxos: Vec<OutPoint>,
 	) -> Result<UserChannelId, Error> {
-		let user_channel_id = self.open_channel_inner(
+		self.open_channel_inner(
 			node_id,
 			address,
-			channel_amount_sats,
+			FundingAmount::Exact { amount_sats: channel_amount_sats },
 			push_to_counterparty_msat,
 			channel_config,
 			false,
-		)?;
-		self.pending_funding_utxos.lock().unwrap().insert(user_channel_id.0, utxos);
-		Ok(user_channel_id)
+			Some(utxos),
+		)
 	}
 
 	/// Connect to a node and open a new announced channel using only the specified UTXOs
 	/// for the funding transaction.
+	///
+	/// As the funding transaction's fee is paid from the same UTXOs, `channel_amount_sats` can be at
+	/// most what funding the channel with all of them would add at our fee estimate for channel
+	/// funding. It also can't exceed what funding it with all of our on-chain funds would add while
+	/// retaining the anchor reserve. Otherwise, this fails with [`Error::InsufficientFunds`].
 	pub fn open_announced_channel_with_utxos(
 		&self, node_id: PublicKey, address: SocketAddress, channel_amount_sats: u64,
 		push_to_counterparty_msat: Option<u64>, channel_config: Option<ChannelConfig>,
@@ -1327,52 +1383,42 @@ impl Node {
 			});
 		}
 
-		let user_channel_id = self.open_channel_inner(
+		self.open_channel_inner(
 			node_id,
 			address,
-			channel_amount_sats,
+			FundingAmount::Exact { amount_sats: channel_amount_sats },
 			push_to_counterparty_msat,
 			channel_config,
 			true,
-		)?;
-		self.pending_funding_utxos.lock().unwrap().insert(user_channel_id.0, utxos);
-		Ok(user_channel_id)
+			Some(utxos),
+		)
 	}
 
 	/// Connect to a node and open a new unannounced channel, funding it with the maximum
 	/// possible amount from the on-chain wallet.
+	///
+	/// If Anchor channels are enabled, the anchor reserve of our existing channels and of the new
+	/// one is retained, as for the other opens.
 	pub fn open_channel_fund_max(
 		&self, node_id: PublicKey, address: SocketAddress, push_to_counterparty_msat: Option<u64>,
 		channel_config: Option<ChannelConfig>, utxos: Option<Vec<OutPoint>>,
 	) -> Result<UserChannelId, Error> {
-		let channel_amount_sats = self.estimate_max_channel_amount(&node_id, utxos.as_deref())?;
-		let user_channel_id = if let Some(utxos) = utxos {
-			let ucid = self.open_channel_inner(
-				node_id,
-				address,
-				channel_amount_sats,
-				push_to_counterparty_msat,
-				channel_config,
-				false,
-			)?;
-			self.pending_funding_utxos.lock().unwrap().insert(ucid.0, utxos);
-			ucid
-		} else {
-			self.open_channel_inner(
-				node_id,
-				address,
-				channel_amount_sats,
-				push_to_counterparty_msat,
-				channel_config,
-				false,
-			)?
-		};
-		self.pending_fund_max.lock().unwrap().insert(user_channel_id.0);
-		Ok(user_channel_id)
+		self.open_channel_inner(
+			node_id,
+			address,
+			FundingAmount::Max,
+			push_to_counterparty_msat,
+			channel_config,
+			false,
+			utxos,
+		)
 	}
 
 	/// Connect to a node and open a new announced channel, funding it with the maximum
 	/// possible amount from the on-chain wallet.
+	///
+	/// If Anchor channels are enabled, the anchor reserve of our existing channels and of the new
+	/// one is retained, as for the other opens.
 	pub fn open_announced_channel_fund_max(
 		&self, node_id: PublicKey, address: SocketAddress, push_to_counterparty_msat: Option<u64>,
 		channel_config: Option<ChannelConfig>, utxos: Option<Vec<OutPoint>>,
@@ -1384,65 +1430,46 @@ impl Node {
 			});
 		}
 
-		let channel_amount_sats = self.estimate_max_channel_amount(&node_id, utxos.as_deref())?;
-		let user_channel_id = if let Some(utxos) = utxos {
-			let ucid = self.open_channel_inner(
-				node_id,
-				address,
-				channel_amount_sats,
-				push_to_counterparty_msat,
-				channel_config,
-				true,
-			)?;
-			self.pending_funding_utxos.lock().unwrap().insert(ucid.0, utxos);
-			ucid
-		} else {
-			self.open_channel_inner(
-				node_id,
-				address,
-				channel_amount_sats,
-				push_to_counterparty_msat,
-				channel_config,
-				true,
-			)?
-		};
-		self.pending_fund_max.lock().unwrap().insert(user_channel_id.0);
-		Ok(user_channel_id)
+		self.open_channel_inner(
+			node_id,
+			address,
+			FundingAmount::Max,
+			push_to_counterparty_msat,
+			channel_config,
+			true,
+			utxos,
+		)
 	}
 
-	fn estimate_max_channel_amount(
-		&self, _peer_node_id: &PublicKey, utxos: Option<&[OutPoint]>,
-	) -> Result<u64, Error> {
-		if !*self.is_running.read().unwrap() {
-			return Err(Error::NotRunning);
+	/// Returns the feerate, in sat/kW, for a splice we initiate: `min_fee_rate` if set, raised to
+	/// the 253 sat/kW floor if below it, otherwise our [`ConfirmationTarget::ChannelFunding`]
+	/// estimate.
+	///
+	/// Returns [`Error::InvalidFeeRate`] if `min_fee_rate` is below 1 sat/vB (250 sat/kW).
+	fn resolve_splice_fee_rate(&self, min_fee_rate: Option<FfiFeeRate>) -> Result<u32, Error> {
+		if let Some(fee_rate) = maybe_map_fee_rate_opt(min_fee_rate) {
+			return splice_fee_rate_per_kw(fee_rate).ok_or_else(|| {
+				log_error!(
+					self.logger,
+					"Failed to splice channel: fee rate of {} sat/kwu is below {} sat/kwu or out of range",
+					fee_rate.to_sat_per_kwu(),
+					MIN_SPLICE_FEE_RATE.to_sat_per_kwu(),
+				);
+				Error::InvalidFeeRate
+			});
 		}
-
-		// For fund_max, don't subtract any anchor reserve — the user wants
-		// maximum channel capacity. Existing wallet UTXOs or future deposits
-		// can cover anchor fee-bumping if needed.
-		let reserve: u64 = 0;
-
-		// Use a dummy P2WSH output script (like a real funding output) for size estimation.
-		let dummy_hash = bitcoin::hashes::Hash::from_byte_array([0u8; 32]);
-		let dummy_script = bitcoin::ScriptBuf::new_p2wsh(&dummy_hash);
-
-		let confirmation_target = fee_estimator::ConfirmationTarget::ChannelFunding;
-		let utxos_owned = utxos.map(|u| u.to_vec());
-
-		let max_amount = self.wallet.estimate_max_funding_amount(
-			dummy_script,
-			confirmation_target,
-			reserve,
-			utxos_owned,
-		)?;
-
-		if max_amount == 0 {
-			return Err(Error::InsufficientFunds);
-		}
-
-		log_info!(self.logger, "Estimated max channel funding amount: {}sats", max_amount,);
-
-		Ok(max_amount)
+		let fee_rate = self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
+		Ok(fee_rate.to_sat_per_kwu().try_into().unwrap_or_else(|_| {
+			let fallback_rate = get_fallback_rate_for_target(ConfirmationTarget::ChannelFunding);
+			log_error!(
+				self.logger,
+				"Splice fee rate estimate of {} sat/kwu is out of range, using {} sat/kwu instead",
+				fee_rate.to_sat_per_kwu(),
+				fallback_rate
+			);
+			debug_assert!(false);
+			fallback_rate
+		}))
 	}
 
 	/// Add funds from the on-chain wallet into an existing channel.
@@ -1451,24 +1478,36 @@ impl Node {
 	/// it. Once negotiation with the counterparty is complete, the channel remains operational
 	/// while waiting for a new funding transaction to confirm.
 	///
+	/// If `min_fee_rate` is set, it will be used as the feerate for our contribution to the splice
+	/// transaction instead of a feerate estimate retrieved from the configured chain source.
+	/// Despite the name, it is the exact feerate: the splice is never negotiated at a higher one.
+	/// As a splice can't be fee-bumped, a feerate below 253 sat/kW, the floor applied to our
+	/// estimates, is raised to it, and one below 250 sat/kW (1 sat/vB) returns
+	/// [`Error::InvalidFeeRate`].
+	///
+	/// The fee for our contribution is paid from the same on-chain funds as `splice_amount_sats`.
+	/// Together, they must fit within our confirmed on-chain funds beyond the anchor reserve, or
+	/// this fails with [`Error::InsufficientFunds`].
+	///
 	/// # Experimental API
 	///
 	/// This API is experimental. Currently, a splice-in will be marked as an outbound payment, but
 	/// this classification may change in the future.
 	pub fn splice_in(
 		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey,
-		splice_amount_sats: u64,
+		splice_amount_sats: u64, min_fee_rate: Option<FfiFeeRate>,
 	) -> Result<(), Error> {
+		if !*self.is_running.read().unwrap() {
+			return Err(Error::NotRunning);
+		}
+
+		let funding_feerate_per_kw = self.resolve_splice_fee_rate(min_fee_rate)?;
+
 		let open_channels =
 			self.channel_manager.list_channels_with_counterparty(&counterparty_node_id);
 		if let Some(channel_details) =
 			open_channels.iter().find(|c| c.user_channel_id == user_channel_id.0)
 		{
-			self.check_sufficient_onchain_funds(splice_amount_sats, &counterparty_node_id, false)?;
-
-			const EMPTY_SCRIPT_SIG_WEIGHT: u64 =
-				1 /* empty script_sig */ * bitcoin::constants::WITNESS_SCALE_FACTOR as u64;
-
 			let funding_txo = channel_details.funding_txo.ok_or_else(|| {
 				log_error!(self.logger, "Failed to splice channel: channel not yet ready",);
 				Error::ChannelSplicingFailed
@@ -1485,25 +1524,53 @@ impl Node {
 				satisfaction_weight: EMPTY_SCRIPT_SIG_WEIGHT + FUNDING_TRANSACTION_WITNESS_WEIGHT,
 			};
 
+			// An amount this large can't be covered anyway, and adding it would overflow.
+			let shared_output_value = shared_input
+				.previous_utxo
+				.value
+				.checked_add(Amount::from_sat(splice_amount_sats))
+				.ok_or_else(|| {
+					log_error!(
+						self.logger,
+						"Unable to splice-in due to insufficient funds. Required: {}sats",
+						splice_amount_sats
+					);
+					Error::InsufficientFunds
+				})?;
 			let shared_output = bitcoin::TxOut {
-				value: shared_input.previous_utxo.value + Amount::from_sat(splice_amount_sats),
+				value: shared_output_value,
 				// will not actually be the exact same script pubkey after splice
 				// but it is the same size and good enough for coin selection purposes
 				script_pubkey: funding_output.script_pubkey.clone(),
 			};
 
-			let fee_rate = self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
+			let fee_rate = bitcoin::FeeRate::from_sat_per_kwu(u64::from(funding_feerate_per_kw));
 
-			let inputs = self
+			let (inputs, inputs_sats) = self
 				.wallet
 				.select_confirmed_utxos(vec![shared_input], &[shared_output], fee_rate)
-				.map_err(|()| {
-					log_error!(
-						self.logger,
-						"Failed to splice channel: insufficient confirmed UTXOs",
-					);
-					Error::ChannelSplicingFailed
+				.map_err(|e| match e {
+					Error::InsufficientFunds => {
+						log_error!(
+							self.logger,
+							"Failed to splice channel: insufficient confirmed funds to splice in {}sats at {} sat/kwu",
+							splice_amount_sats,
+							funding_feerate_per_kw,
+						);
+						e
+					},
+					_ => {
+						log_error!(self.logger, "Failed to splice channel: unable to select UTXOs");
+						Error::ChannelSplicingFailed
+					},
 				})?;
+
+			self.check_funds_for_splice_in(
+				inputs_sats,
+				inputs.len(),
+				splice_amount_sats,
+				funding_feerate_per_kw,
+			)?;
 
 			// insert channel's funding utxo into the wallet so we can later calculate fees
 			// correctly when viewing this splice-in.
@@ -1515,14 +1582,6 @@ impl Node {
 				value: Amount::from_sat(splice_amount_sats),
 				inputs,
 				change_script: Some(change_address.script_pubkey()),
-			};
-
-			let funding_feerate_per_kw: u32 = match fee_rate.to_sat_per_kwu().try_into() {
-				Ok(fee_rate) => fee_rate,
-				Err(_) => {
-					debug_assert!(false);
-					fee_estimator::get_fallback_rate_for_target(ConfirmationTarget::ChannelFunding)
-				},
 			};
 
 			self.channel_manager
@@ -1567,6 +1626,17 @@ impl Node {
 	/// it. Once negotiation with the counterparty is complete, the channel remains operational
 	/// while waiting for a new funding transaction to confirm.
 	///
+	/// If `min_fee_rate` is set, it will be used as the feerate for our contribution to the splice
+	/// transaction instead of a feerate estimate retrieved from the configured chain source.
+	/// Despite the name, it is the exact feerate: the splice is never negotiated at a higher one.
+	/// As a splice can't be fee-bumped, a feerate below 253 sat/kW, the floor applied to our
+	/// estimates, is raised to it, and one below 250 sat/kW (1 sat/vB) returns
+	/// [`Error::InvalidFeeRate`].
+	///
+	/// The fee for our contribution is paid from our channel balance, on top of
+	/// `splice_amount_sats`. If our outbound capacity can't cover both, this fails with
+	/// [`Error::InsufficientFunds`].
+	///
 	/// # Experimental API
 	///
 	/// This API is experimental. Currently, a splice-out will be marked as an inbound payment if
@@ -1574,37 +1644,41 @@ impl Node {
 	/// in the future.
 	pub fn splice_out(
 		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey, address: &Address,
-		splice_amount_sats: u64,
+		splice_amount_sats: u64, min_fee_rate: Option<FfiFeeRate>,
 	) -> Result<(), Error> {
+		if !*self.is_running.read().unwrap() {
+			return Err(Error::NotRunning);
+		}
+
+		let funding_feerate_per_kw = self.resolve_splice_fee_rate(min_fee_rate)?;
+
 		let open_channels =
 			self.channel_manager.list_channels_with_counterparty(&counterparty_node_id);
 		if let Some(channel_details) =
 			open_channels.iter().find(|c| c.user_channel_id == user_channel_id.0)
 		{
-			let splice_amount_msat =
-				splice_amount_sats.checked_mul(1_000).ok_or(Error::ChannelSplicingFailed)?;
-			if splice_amount_msat > channel_details.outbound_capacity_msat {
-				return Err(Error::ChannelSplicingFailed);
+			let output = bitcoin::TxOut {
+				value: Amount::from_sat(splice_amount_sats),
+				script_pubkey: address.script_pubkey(),
+			};
+
+			// The fee is paid from our channel balance, on top of the amount.
+			let fee_sats = splice_out_fee_sats(&output, funding_feerate_per_kw);
+			let required_msat = splice_amount_sats.saturating_add(fee_sats).saturating_mul(1_000);
+			if required_msat > channel_details.outbound_capacity_msat {
+				log_error!(
+					self.logger,
+					"Failed to splice channel: splice-out of {}sats plus a fee of {}sats exceeds outbound capacity of {}msat",
+					splice_amount_sats,
+					fee_sats,
+					channel_details.outbound_capacity_msat,
+				);
+				return Err(Error::InsufficientFunds);
 			}
 
 			self.wallet.parse_and_validate_address(address)?;
 
-			let contribution = SpliceContribution::SpliceOut {
-				outputs: vec![bitcoin::TxOut {
-					value: Amount::from_sat(splice_amount_sats),
-					script_pubkey: address.script_pubkey(),
-				}],
-			};
-
-			let fee_rate = self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
-			let funding_feerate_per_kw: u32 = match fee_rate.to_sat_per_kwu().try_into() {
-				Ok(fee_rate) => fee_rate,
-				Err(_) => {
-					debug_assert!(false, "FeeRate should always fit within u32");
-					log_error!(self.logger, "FeeRate should always fit within u32");
-					fee_estimator::get_fallback_rate_for_target(ConfirmationTarget::ChannelFunding)
-				},
-			};
+			let contribution = SpliceContribution::SpliceOut { outputs: vec![output] };
 
 			let funding_txo = channel_details.funding_txo.ok_or_else(|| {
 				log_error!(self.logger, "Failed to splice channel: channel not yet ready",);
@@ -1627,7 +1701,16 @@ impl Node {
 					None,
 				)
 				.map_err(|e| {
-					log_error!(self.logger, "Failed to splice channel: {:?}", e);
+					// LDK checks our balance net of the commitment fee against the post-splice
+					// reserve, rather than our outbound capacity, so a splice-out at the limit can
+					// still be refused here.
+					log_error!(
+						self.logger,
+						"Failed to splice out {}sats at {} sat/kwu: {:?}",
+						splice_amount_sats,
+						funding_feerate_per_kw,
+						e
+					);
 					Error::ChannelSplicingFailed
 				})
 		} else {
@@ -2332,6 +2415,32 @@ impl_writeable_tlv_based!(NodeMetrics, {
 	(8, latest_node_announcement_broadcast_timestamp, option),
 	(10, latest_channel_monitor_archival_height, option),
 });
+
+/// The amount to fund a new channel with.
+#[derive(Clone, Copy)]
+pub(crate) enum FundingAmount {
+	/// Exactly `amount_sats`.
+	Exact { amount_sats: u64 },
+	/// The most our on-chain funds, or the given UTXOs, can fund while retaining the anchor
+	/// reserve.
+	Max,
+}
+
+/// Returns the anchor reserve we retain for a new channel with `peer_node_id`, which supports the
+/// features in `init_features`.
+pub(crate) fn new_channel_anchor_reserve_sats(
+	config: &Config, init_features: &InitFeatures, peer_node_id: &PublicKey,
+) -> u64 {
+	config.anchor_channels_config.as_ref().map_or(0, |c| {
+		if init_features.supports_anchors_zero_fee_htlc_tx()
+			&& !c.trusted_peers_no_reserve.contains(peer_node_id)
+		{
+			c.per_channel_reserve_sats
+		} else {
+			0
+		}
+	})
+}
 
 pub(crate) fn total_anchor_channels_reserve_sats(
 	channel_manager: &ChannelManager, config: &Config,

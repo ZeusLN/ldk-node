@@ -1,3 +1,41 @@
+# Pending
+
+## Feature and API updates
+- `Node::splice_in` and `Node::splice_out` now take an optional `min_fee_rate`. If set, it is
+  used as the feerate for our contribution to the splice transaction instead of a feerate estimate
+  retrieved from the configured chain source. On this release line it is the exact feerate, as
+  the splice is never negotiated at a higher one. As a splice can't be fee-bumped, a feerate below
+  253 sat/kW, the floor applied to our estimates, is raised to it, and one below 250 sat/kW
+  (1 sat/vB) is rejected with `NodeError::InvalidFeeRate`. (#1159)
+
+## Bug Fixes and Improvements
+- While a splice is pending, `Node::list_balances` now reports each channel's balance from its
+  newest funding, consistently with `total_lightning_balance_sats`. (#865)
+- `Node::splice_in` and `Node::splice_out` now fail with `NodeError::NotRunning` if the node is
+  not running, instead of queuing a splice that never happens.
+- `Node::splice_in` now fails with `NodeError::InsufficientFunds` instead of
+  `NodeError::ChannelSplicingFailed` if our confirmed funds can't cover the fee, and
+  `Node::splice_out` does so if our outbound capacity can't cover the amount plus the fee.
+  `Node::splice_in` likewise does so if the fee would spend part of the anchor reserve, which it
+  previously could. (#1223)
+- Opening a channel now accounts for the funding transaction's fee when checking the anchor
+  reserve, and fails with `NodeError::InsufficientFunds` if the amount exceeds what funding the
+  channel with all of our on-chain funds would add at our fee estimate, or, for
+  `Node::open_channel_with_utxos` and `Node::open_announced_channel_with_utxos`, what the given
+  UTXOs would. Previously, a high fee estimate could spend part of the anchor reserve, or the
+  funding transaction could fail to be built after the channel had already been negotiated.
+  (#1204)
+- When acting as an LSPS2 service, we likewise account for the funding transaction's fee when
+  checking that a JIT channel can be opened while retaining the anchor reserve. (#1204)
+- `Node::open_channel_fund_max` and `Node::open_announced_channel_fund_max` now retain the anchor
+  reserve, as the other opens do. Previously, they failed with `NodeError::InsufficientFunds`
+  whenever a reserve applied.
+
+## Compatibility Notes
+- The new `min_fee_rate` argument of `Node::splice_in` and `Node::splice_out` is required, so
+  Rust callers and users of the language bindings need to pass it, or `None` to keep using the
+  feerate estimate.
+
 # 0.7.1 - Oct. 12, 2026
 This patch release backports a number of bug fixes and security-relevant hardening.
 

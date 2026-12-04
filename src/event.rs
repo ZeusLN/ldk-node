@@ -7,7 +7,7 @@
 
 use core::future::Future;
 use core::task::{Poll, Waker};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -36,7 +36,6 @@ use rand::{rng, Rng};
 use crate::config::{may_announce_channel, Config};
 use crate::connection::ConnectionManager;
 use crate::data_store::DataStoreUpdateResult;
-use crate::fee_estimator::ConfirmationTarget;
 use crate::io::{
 	EVENT_QUEUE_PERSISTENCE_KEY, EVENT_QUEUE_PERSISTENCE_PRIMARY_NAMESPACE,
 	EVENT_QUEUE_PERSISTENCE_SECONDARY_NAMESPACE,
@@ -498,8 +497,6 @@ where
 	static_invoice_store: Option<StaticInvoiceStore>,
 	onion_messenger: Arc<OnionMessenger>,
 	om_mailbox: Option<Arc<OnionMessageMailbox>>,
-	pending_funding_utxos: Arc<Mutex<HashMap<u128, Vec<OutPoint>>>>,
-	pending_fund_max: Arc<Mutex<HashSet<u128>>>,
 }
 
 impl<L: Deref + Clone + Sync + Send + 'static> EventHandler<L>
@@ -516,8 +513,7 @@ where
 		closed_channel_store: Arc<ClosedChannelStore>,
 		static_invoice_store: Option<StaticInvoiceStore>, onion_messenger: Arc<OnionMessenger>,
 		om_mailbox: Option<Arc<OnionMessageMailbox>>, runtime: Arc<Runtime>, logger: L,
-		config: Arc<Config>, pending_funding_utxos: Arc<Mutex<HashMap<u128, Vec<OutPoint>>>>,
-		pending_fund_max: Arc<Mutex<HashSet<u128>>>,
+		config: Arc<Config>,
 	) -> Self {
 		Self {
 			event_queue,
@@ -537,8 +533,6 @@ where
 			static_invoice_store,
 			onion_messenger,
 			om_mailbox,
-			pending_funding_utxos,
-			pending_fund_max,
 		}
 	}
 
@@ -553,26 +547,17 @@ where
 			} => {
 				// Construct the raw transaction with the output that is paid the amount of the
 				// channel.
-				let confirmation_target = ConfirmationTarget::ChannelFunding;
-
 				// We set nLockTime to the current height to discourage fee sniping.
 				let cur_height = self.channel_manager.current_best_block().height;
 				let locktime = LockTime::from_height(cur_height).unwrap_or(LockTime::ZERO);
-
-				// Look up and remove any pending UTXOs for coin control.
-				let pending_utxos =
-					self.pending_funding_utxos.lock().unwrap().remove(&user_channel_id);
-				// Clean up fund_max flag if present.
-				self.pending_fund_max.lock().unwrap().remove(&user_channel_id);
 
 				// Sign the final funding transaction and broadcast it.
 				let channel_amount = Amount::from_sat(channel_value_satoshis);
 				match self.wallet.create_funding_transaction(
 					output_script,
 					channel_amount,
-					confirmation_target,
+					user_channel_id,
 					locktime,
-					pending_utxos,
 				) {
 					Ok(final_tx) => {
 						let needs_manual_broadcast =
@@ -1535,6 +1520,9 @@ where
 				last_local_balance_msat,
 			} => {
 				log_info!(self.logger, "Channel {} closed due to: {}", channel_id, reason);
+
+				// A channel closed before its funding transaction was built won't be funded.
+				self.wallet.remove_pending_funding(user_channel_id);
 
 				let closed_at_timestamp = SystemTime::now()
 					.duration_since(UNIX_EPOCH)

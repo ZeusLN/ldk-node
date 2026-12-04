@@ -5,6 +5,7 @@
 // http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
 // accordance with one or both of these licenses.
 
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::ops::Deref;
 use std::pin::Pin;
@@ -15,7 +16,7 @@ use bdk_chain::spk_client::{FullScanRequest, SyncRequest};
 use bdk_wallet::descriptor::ExtendedDescriptor;
 #[allow(deprecated)]
 use bdk_wallet::SignOptions;
-use bdk_wallet::{Balance, KeychainKind, PersistedWallet, Update};
+use bdk_wallet::{Balance, KeychainKind, LocalOutput, PersistedWallet, Update};
 use bitcoin::address::NetworkUnchecked;
 use bitcoin::blockdata::constants::WITNESS_SCALE_FACTOR;
 use bitcoin::blockdata::locktime::absolute::LockTime;
@@ -47,12 +48,15 @@ use lightning_invoice::RawBolt11Invoice;
 use persist::KVStoreWalletPersister;
 
 use crate::config::Config;
-use crate::fee_estimator::{ConfirmationTarget, FeeEstimator, OnchainFeeEstimator};
+use crate::fee_estimator::{
+	ConfirmationTarget, FeeEstimator, OnchainFeeEstimator, DUST_LIMIT_SATS, P2WPKH_INPUT_WEIGHT,
+	P2WPKH_OUTPUT_WEIGHT,
+};
 use crate::logger::{log_debug, log_error, log_info, log_trace, LdkLogger, Logger};
 use crate::payment::store::ConfirmationStatus;
 use crate::payment::{PaymentDetails, PaymentDirection, PaymentStatus};
 use crate::types::{Broadcaster, PaymentStore};
-use crate::Error;
+use crate::{Error, FundingAmount};
 
 pub(crate) enum OnchainSendAmount {
 	ExactRetainingReserve { amount_sats: u64, cur_anchor_reserve_sats: u64 },
@@ -72,6 +76,21 @@ pub(crate) struct Wallet {
 	payment_store: Arc<PaymentStore>,
 	config: Arc<Config>,
 	logger: Arc<Logger>,
+	// What the funding transaction of each channel we're opening is built with, by
+	// `user_channel_id`. An entry stays until our wallet sees its inputs spent, or the channel
+	// closes, so later opens don't select those inputs or count the funds they take.
+	pending_fundings: Mutex<HashMap<u128, PendingFunding>>,
+}
+
+/// What the funding transaction of a channel we're opening is built with.
+pub(crate) struct PendingFunding {
+	/// The fee rate the funds for the open were checked at.
+	pub(crate) fee_rate: FeeRate,
+	/// The inputs the funding transaction spends: the ones the funds check selected, or the
+	/// UTXOs given for the open. `None` only for an amount too small for any channel.
+	pub(crate) utxos: Option<Vec<OutPoint>>,
+	/// What the funding transaction takes from our wallet, the amount plus the fee.
+	pub(crate) wallet_spend_sats: u64,
 }
 
 impl Wallet {
@@ -83,7 +102,17 @@ impl Wallet {
 	) -> Self {
 		let inner = Mutex::new(wallet);
 		let persister = Mutex::new(wallet_persister);
-		Self { inner, persister, broadcaster, fee_estimator, payment_store, config, logger }
+		let pending_fundings = Mutex::new(HashMap::new());
+		Self {
+			inner,
+			persister,
+			broadcaster,
+			fee_estimator,
+			payment_store,
+			config,
+			logger,
+			pending_fundings,
+		}
 	}
 
 	pub(crate) fn get_full_scan_request(&self) -> FullScanRequest<KeychainKind> {
@@ -240,39 +269,53 @@ impl Wallet {
 		Ok(())
 	}
 
+	/// Sets what the funding transaction of the channel with `user_channel_id` is built with. Set
+	/// before the channel is created, so it's in place for its funding transaction.
+	/// Drops what was set for the funding transaction of the channel with `user_channel_id`, for a
+	/// channel that won't be funded.
+	pub(crate) fn remove_pending_funding(&self, user_channel_id: u128) {
+		self.pending_fundings.lock().unwrap().remove(&user_channel_id);
+	}
+
+	/// Builds the funding transaction of the channel with `user_channel_id` from the inputs its
+	/// funds check selected, at the fee rate it was checked at, or else from any of our funds at
+	/// our [`ConfirmationTarget::ChannelFunding`] estimate.
+	///
+	/// The entry for the channel stays until our wallet sees its inputs spent, see
+	/// [`Self::reserve_funds_for_new_channel`].
 	#[allow(deprecated)]
 	pub(crate) fn create_funding_transaction(
-		&self, output_script: ScriptBuf, amount: Amount, confirmation_target: ConfirmationTarget,
-		locktime: LockTime, utxos: Option<Vec<OutPoint>>,
+		&self, output_script: ScriptBuf, amount: Amount, user_channel_id: u128, locktime: LockTime,
 	) -> Result<Transaction, Error> {
-		let fee_rate = self.fee_estimator.estimate_fee_rate(confirmation_target);
-
 		let mut locked_wallet = self.inner.lock().unwrap();
-		let mut tx_builder = locked_wallet.build_tx();
-
-		tx_builder.add_recipient(output_script, amount).fee_rate(fee_rate).nlocktime(locktime);
-
-		// Apply UTXO selection constraints if specified.
-		if let Some(ref selected_utxos) = utxos {
-			for outpoint in selected_utxos {
-				tx_builder.add_utxo(*outpoint).map_err(|e| {
-					log_error!(self.logger, "Failed to add UTXO {:?}: {}", outpoint, e);
-					Error::OnchainTxCreationFailed
-				})?;
+		let (fee_rate, utxos, excluded_outpoints) = {
+			let locked_fundings = self.pending_fundings.lock().unwrap();
+			match locked_fundings.get(&user_channel_id) {
+				Some(PendingFunding { fee_rate, utxos: Some(utxos), .. }) => {
+					(*fee_rate, Some(utxos.clone()), Vec::new())
+				},
+				funding => {
+					let fee_rate = funding.map(|f| f.fee_rate).unwrap_or_else(|| {
+						self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding)
+					});
+					let unspent: Vec<LocalOutput> = locked_wallet.list_unspent().collect();
+					let mut excluded_outpoints = funding_excluded_outpoints(&unspent, fee_rate);
+					excluded_outpoints.extend(held_funding_inputs(&locked_fundings).0);
+					(fee_rate, None, excluded_outpoints)
+				},
 			}
-			tx_builder.manually_selected_only();
-		}
-
-		let mut psbt = match tx_builder.finish() {
-			Ok(psbt) => {
-				log_trace!(self.logger, "Created funding PSBT: {:?}", psbt);
-				psbt
-			},
-			Err(err) => {
-				log_error!(self.logger, "Failed to create funding transaction: {}", err);
-				return Err(err.into());
-			},
 		};
+		let mut psbt = self.build_funding_psbt(
+			&mut locked_wallet,
+			output_script,
+			amount,
+			fee_rate,
+			locktime,
+			utxos.as_deref(),
+			&excluded_outpoints,
+			false,
+		)?;
+		log_trace!(self.logger, "Created funding PSBT: {:?}", psbt);
 
 		match locked_wallet.sign(&mut psbt, SignOptions::default()) {
 			Ok(finalized) => {
@@ -300,73 +343,345 @@ impl Wallet {
 		Ok(tx)
 	}
 
-	/// Estimate the maximum channel funding amount by building a dummy drain transaction
-	/// to the given output script. Returns the amount that would be sent to the funding output.
-	#[allow(deprecated)]
-	pub(crate) fn estimate_max_funding_amount(
-		&self, output_script: ScriptBuf, confirmation_target: ConfirmationTarget,
-		cur_anchor_reserve_sats: u64, utxos: Option<Vec<OutPoint>>,
+	/// Estimates the maximum amount a channel funding transaction at `fee_rate` could fund while
+	/// retaining `cur_anchor_reserve_sats`, by draining our funds. The funding transaction for that
+	/// amount pays the reserve as change instead, which can make its fee differ slightly, so
+	/// [`Self::reserve_funds_for_new_channel`] checks the actual one.
+	///
+	/// If `utxos` is given, the transaction spends exactly those, as a funding transaction built
+	/// from them does. Otherwise it may spend any of our outputs except `excluded_outpoints`, see
+	/// [`funding_excluded_outpoints`].
+	fn get_max_funding_amount(
+		&self, locked_wallet: &mut PersistedWallet<KVStoreWalletPersister>,
+		cur_anchor_reserve_sats: u64, fee_rate: FeeRate, utxos: Option<&[OutPoint]>,
+		excluded_outpoints: &[OutPoint],
 	) -> Result<u64, Error> {
-		let fee_rate = self.fee_estimator.estimate_fee_rate(confirmation_target);
-
-		let mut locked_wallet = self.inner.lock().unwrap();
-
-		// If we need to retain an anchor reserve, we can't simply drain.
-		// Instead, build a tx that drains to the funding output while keeping
-		// a change output for the reserve.
-		const DUST_LIMIT_SATS: u64 = 546;
-
-		// Get change address before building tx to avoid borrow conflict.
-		let change_script = if cur_anchor_reserve_sats > DUST_LIMIT_SATS {
-			Some(locked_wallet.peek_address(KeychainKind::Internal, 0).address.script_pubkey())
-		} else {
-			None
-		};
-
-		let output_script_for_find = output_script.clone();
-		let mut tx_builder = locked_wallet.build_tx();
-
-		if let Some(change_script) = change_script {
-			tx_builder
-				.drain_wallet()
-				.drain_to(output_script)
-				.add_recipient(change_script, Amount::from_sat(cur_anchor_reserve_sats))
-				.fee_rate(fee_rate);
-		} else {
-			tx_builder.drain_wallet().drain_to(output_script).fee_rate(fee_rate);
+		let balance = locked_wallet.balance();
+		let spendable_amount_sats =
+			self.get_balances_inner(balance, cur_anchor_reserve_sats).map(|(_, s)| s).unwrap_or(0);
+		if spendable_amount_sats == 0 {
+			log_error!(
+				self.logger,
+				"Unable to determine max funding amount: no spendable funds available."
+			);
+			return Err(Error::InsufficientFunds);
 		}
 
-		if let Some(ref selected_utxos) = utxos {
-			for outpoint in selected_utxos {
-				tx_builder.add_utxo(*outpoint).map_err(|e| {
-					log_error!(self.logger, "Failed to add UTXO {:?}: {}", outpoint, e);
-					Error::OnchainTxCreationFailed
-				})?;
-			}
-			tx_builder.manually_selected_only();
-		}
+		// A reserve too small for an output of its own is kept back from the funding amount.
+		let reserve_kept_back_sats =
+			if cur_anchor_reserve_sats > DUST_LIMIT_SATS { 0 } else { cur_anchor_reserve_sats };
 
-		let psbt = match tx_builder.finish() {
-			Ok(psbt) => psbt,
-			Err(err) => {
-				log_error!(self.logger, "Failed to estimate max funding amount: {}", err);
-				return Err(err.into());
-			},
-		};
+		// Use a dummy P2WSH script (34 bytes) to match the size of a real funding output.
+		let dummy_p2wsh_script = ScriptBuf::new().to_p2wsh();
+		let psbt = self.build_reserve_retaining_drain_psbt(
+			locked_wallet,
+			dummy_p2wsh_script.clone(),
+			cur_anchor_reserve_sats,
+			fee_rate,
+			utxos,
+			excluded_outpoints,
+		)?;
 
-		// Find the drain output (the one paying to our output_script).
-		// Cancel the tx so BDK doesn't reserve the change address.
-		let funding_amount = psbt
+		let max_amount = psbt
 			.unsigned_tx
 			.output
 			.iter()
-			.find(|o| o.script_pubkey == output_script_for_find)
+			.find(|o| o.script_pubkey == dummy_p2wsh_script)
 			.map(|o| o.value.to_sat())
-			.unwrap_or(0);
+			.ok_or_else(|| {
+				log_error!(self.logger, "Failed to find drain output in temporary transaction");
+				Error::InsufficientFunds
+			})?
+			.saturating_sub(reserve_kept_back_sats);
 
-		locked_wallet.cancel_tx(&psbt.unsigned_tx);
+		if max_amount < DUST_LIMIT_SATS {
+			log_error!(
+				self.logger,
+				"Unable to proceed: available funds would be consumed entirely by fees. Available: {}sats, drain output: {}sats.",
+				spendable_amount_sats,
+				max_amount,
+			);
+			return Err(Error::InsufficientFunds);
+		}
 
-		Ok(funding_amount)
+		Ok(max_amount)
+	}
+
+	/// Builds a transaction draining our funds to `drain_script` at `fee_rate` that pays
+	/// `reserve_sats` back to us as an output of its own, unless it's too small for one. It spends
+	/// exactly `utxos` if given, or else any of our funds except `excluded_outpoints`.
+	///
+	/// The transaction is only for working out amounts and fees, and we intentionally don't
+	/// `cancel_tx` it: draining to a fixed script means BDK neither reserves a change address nor
+	/// locks inputs for it. Cancelling it would instead clear the usage mark on the anchor reserve
+	/// placeholder address, which a pending transaction may have reserved as its change address,
+	/// leading to address reuse.
+	fn build_reserve_retaining_drain_psbt(
+		&self, locked_wallet: &mut PersistedWallet<KVStoreWalletPersister>,
+		drain_script: ScriptBuf, reserve_sats: u64, fee_rate: FeeRate, utxos: Option<&[OutPoint]>,
+		excluded_outpoints: &[OutPoint],
+	) -> Result<Psbt, Error> {
+		let reserve_address = (reserve_sats > DUST_LIMIT_SATS)
+			.then(|| locked_wallet.peek_address(KeychainKind::Internal, 0));
+
+		let mut tx_builder = locked_wallet.build_tx();
+		tx_builder.drain_to(drain_script).fee_rate(fee_rate);
+		match utxos {
+			Some(utxos) => {
+				tx_builder.add_utxos(utxos).map_err(|e| {
+					log_error!(self.logger, "Failed to add UTXOs {:?}: {}", utxos, e);
+					Error::OnchainTxCreationFailed
+				})?;
+				tx_builder.manually_selected_only();
+			},
+			None => {
+				tx_builder.drain_wallet().unspendable(excluded_outpoints.to_vec());
+			},
+		}
+		if let Some(address_info) = reserve_address {
+			tx_builder.add_recipient(
+				address_info.address.script_pubkey(),
+				Amount::from_sat(reserve_sats),
+			);
+		}
+
+		tx_builder.finish().map_err(|err| {
+			log_error!(self.logger, "Failed to create temporary drain transaction: {}", err);
+			Error::from(err)
+		})
+	}
+
+	/// Checks that we can fund a new channel with `amount` at `fee_rate`, from `utxos` if given,
+	/// and returns the channel's amount. Fails with [`Error::InsufficientFunds`] otherwise.
+	///
+	/// The check builds the funding transaction as a dry run, so what it takes from our wallet, the
+	/// amount plus the fee, including any change too small to keep, is what the real one takes.
+	/// What's left of our spendable funds, other than outputs that cost more to spend than they
+	/// hold and what other channels we're opening take, then has to cover the anchor reserve of
+	/// our existing channels, `cur_anchor_reserve_sats`, and of the new one,
+	/// `new_channel_reserve_sats`.
+	///
+	/// If it passes, the inputs the dry run selected are set aside for the channel with
+	/// `user_channel_id`, and [`Self::create_funding_transaction`] spends exactly those. Other opens
+	/// don't select them until our wallet sees them spent or the channel closes, so two opens
+	/// can't both count the same funds.
+	///
+	/// For [`FundingAmount::Max`], it starts from the estimate of `get_max_funding_amount` and
+	/// lowers it by whatever the funding transaction for it still lacks, until one fits.
+	pub(crate) fn reserve_funds_for_new_channel(
+		&self, user_channel_id: u128, amount: FundingAmount, cur_anchor_reserve_sats: u64,
+		new_channel_reserve_sats: u64, fee_rate: FeeRate, utxos: Option<&[OutPoint]>,
+	) -> Result<u64, Error> {
+		let total_anchor_reserve_sats =
+			cur_anchor_reserve_sats.saturating_add(new_channel_reserve_sats);
+
+		let mut locked_wallet = self.inner.lock().unwrap();
+		let mut locked_fundings = self.pending_fundings.lock().unwrap();
+		// Read once: every check below works on our unspent outputs.
+		let unspent: Vec<LocalOutput> = locked_wallet.list_unspent().collect();
+		prune_spent_fundings(&unspent, &mut locked_fundings);
+		let (held_inputs, held_spend_sats) = held_funding_inputs(&locked_fundings);
+		if let Some(utxos) = utxos {
+			if let Some(held) = utxos.iter().find(|utxo| held_inputs.contains(utxo)) {
+				log_error!(
+					self.logger,
+					"Unable to create channel: UTXO {} already funds another channel we're opening",
+					held,
+				);
+				return Err(Error::InsufficientFunds);
+			}
+		}
+
+		// Given UTXOs are spent as given, so nothing is left out of them.
+		let excluded_outpoints = match utxos {
+			Some(_) => Vec::new(),
+			None => funding_excluded_outpoints(&unspent, fee_rate)
+				.into_iter()
+				.chain(held_inputs)
+				.collect(),
+		};
+		let uneconomical_spendable_sats = uneconomical_spendable_sats(&unspent, fee_rate);
+
+		let mut amount_sats = match amount {
+			FundingAmount::Exact { amount_sats } => amount_sats,
+			FundingAmount::Max => {
+				// From given UTXOs, the most they fund. The rest of our funds may keep the reserve.
+				let reserve_sats = if utxos.is_some() { 0 } else { total_anchor_reserve_sats };
+				self.get_max_funding_amount(
+					&mut locked_wallet,
+					reserve_sats,
+					fee_rate,
+					utxos,
+					&excluded_outpoints,
+				)?
+			},
+		};
+
+		// Outputs that cost more to spend than they hold can't cover the reserve, and funds other
+		// channels we're opening take aren't ours to spend.
+		let spendable_sats = locked_wallet
+			.balance()
+			.trusted_spendable()
+			.to_sat()
+			.saturating_sub(uneconomical_spendable_sats)
+			.saturating_sub(held_spend_sats);
+		// What the funding transaction may take from our wallet. Given UTXOs are spent whole and
+		// the funding transaction returns their change to us, so they count in full, even an
+		// unconfirmed deposit or an output our spendable funds leave out, alongside the rest of
+		// our funds.
+		let available_sats = match utxos {
+			None => spendable_sats.saturating_sub(total_anchor_reserve_sats),
+			Some(utxos) => {
+				let (given_sats, given_spendable_sats) =
+					given_utxos_sats(&unspent, utxos, fee_rate);
+				spendable_sats
+					.saturating_sub(given_spendable_sats)
+					.saturating_add(given_sats)
+					.saturating_sub(total_anchor_reserve_sats)
+			},
+		};
+
+		// Each attempt lowers the amount by what the previous one lacked. As the fee barely
+		// changes with it, the second attempt fits unless change appears or disappears.
+		const MAX_ATTEMPTS: usize = 4;
+		// What a change output costs at `fee_rate`, and the least it must hold to be created.
+		let change_output_fee_sats =
+			fee_rate.fee_wu(Weight::from_wu(P2WPKH_OUTPUT_WEIGHT)).map_or(u64::MAX, |f| f.to_sat());
+		let change_dust_limit_sats = dry_run_change_script().minimal_non_dust().to_sat();
+		for _ in 0..MAX_ATTEMPTS {
+			if amount_sats < DUST_LIMIT_SATS {
+				match amount {
+					// No funding output this small can be built, and LDK refuses a channel this
+					// small anyway, so leave it to `create_channel` to say so.
+					FundingAmount::Exact { .. } => {
+						let funding = PendingFunding {
+							fee_rate,
+							utxos: utxos.map(|utxos| utxos.to_vec()),
+							wallet_spend_sats: 0,
+						};
+						locked_fundings.insert(user_channel_id, funding);
+						return Ok(amount_sats);
+					},
+					FundingAmount::Max => break,
+				}
+			}
+
+			// A dummy P2WSH script (34 bytes) of the size of the real funding output.
+			let dummy_p2wsh_script = ScriptBuf::new().to_p2wsh();
+			let psbt = match self.build_funding_psbt(
+				&mut locked_wallet,
+				dummy_p2wsh_script,
+				Amount::from_sat(amount_sats),
+				fee_rate,
+				LockTime::ZERO,
+				utxos,
+				&excluded_outpoints,
+				true,
+			) {
+				Ok(psbt) => psbt,
+				Err(Error::InsufficientFunds) => {
+					log_error!(
+						self.logger,
+						"Unable to create channel due to insufficient funds. Requested: {}sats, which our {} can't fund at {} sat/kw",
+						amount_sats,
+						if utxos.is_some() { "given UTXOs" } else { "funds" },
+						fee_rate.to_sat_per_kwu(),
+					);
+					return Err(Error::InsufficientFunds);
+				},
+				Err(e) => return Err(e),
+			};
+			let fee_sats = psbt.fee().map_err(|e| {
+				log_error!(self.logger, "Failed to compute funding transaction fee: {}", e);
+				Error::OnchainTxCreationFailed
+			})?;
+			let wallet_spend_sats = amount_sats.saturating_add(fee_sats.to_sat());
+			if wallet_spend_sats <= available_sats {
+				let inputs = psbt.unsigned_tx.input.iter().map(|input| input.previous_output);
+				let funding =
+					PendingFunding { fee_rate, utxos: Some(inputs.collect()), wallet_spend_sats };
+				locked_fundings.insert(user_channel_id, funding);
+				return Ok(amount_sats);
+			}
+
+			if let FundingAmount::Exact { .. } = amount {
+				log_error!(
+					self.logger,
+					"Unable to create channel due to insufficient funds. Requested: {}sats, taking {}sats with the funding fee at {} sat/kw, of {}sats spendable beyond the {}sats anchor reserve",
+					amount_sats,
+					wallet_spend_sats,
+					fee_rate.to_sat_per_kwu(),
+					available_sats,
+					total_anchor_reserve_sats,
+				);
+				return Err(Error::InsufficientFunds);
+			}
+			// Without change, what's left over after the amount and fee went to the fee, so lowering
+			// the amount by the shortfall alone would leave it there and take the same again. Lower
+			// it far enough for change to appear: the shortfall, the change output's fee and its
+			// dust limit. The funding transaction then returns the rest as change.
+			let shortfall_sats = wallet_spend_sats - available_sats;
+			let has_change = psbt
+				.unsigned_tx
+				.output
+				.iter()
+				.any(|output| output.script_pubkey == dry_run_change_script());
+			let step_sats = if has_change {
+				shortfall_sats
+			} else {
+				shortfall_sats
+					.saturating_add(change_output_fee_sats)
+					.saturating_add(change_dust_limit_sats)
+			};
+			amount_sats = amount_sats.saturating_sub(step_sats);
+		}
+
+		log_error!(
+			self.logger,
+			"Unable to create channel due to insufficient funds: none of our funds are left to fund it at {} sat/kw beyond the {}sats anchor reserve",
+			fee_rate.to_sat_per_kwu(),
+			total_anchor_reserve_sats,
+		);
+		Err(Error::InsufficientFunds)
+	}
+
+	/// Builds a transaction funding a channel with `amount` to `output_script` at `fee_rate`, from
+	/// exactly `utxos` if given, or else from any of our funds except `excluded_outpoints`, see
+	/// [`funding_excluded_outpoints`].
+	///
+	/// With `dry_run`, change goes to a dummy script of the size of ours rather than to our next
+	/// change address, which building would otherwise reveal and mark used.
+	fn build_funding_psbt(
+		&self, locked_wallet: &mut PersistedWallet<KVStoreWalletPersister>,
+		output_script: ScriptBuf, amount: Amount, fee_rate: FeeRate, locktime: LockTime,
+		utxos: Option<&[OutPoint]>, excluded_outpoints: &[OutPoint], dry_run: bool,
+	) -> Result<Psbt, Error> {
+		let mut tx_builder = locked_wallet.build_tx();
+		tx_builder.add_recipient(output_script, amount).fee_rate(fee_rate).nlocktime(locktime);
+		match utxos {
+			Some(utxos) => {
+				tx_builder.add_utxos(utxos).map_err(|e| {
+					log_error!(self.logger, "Failed to add UTXOs {:?}: {}", utxos, e);
+					Error::OnchainTxCreationFailed
+				})?;
+				tx_builder.manually_selected_only();
+			},
+			None => {
+				tx_builder.unspendable(excluded_outpoints.to_vec());
+			},
+		}
+		if dry_run {
+			tx_builder.drain_to(dry_run_change_script());
+		}
+
+		tx_builder.finish().map_err(|err| {
+			if dry_run {
+				log_debug!(self.logger, "Failed to create temporary funding transaction: {}", err);
+			} else {
+				log_error!(self.logger, "Failed to create funding transaction: {}", err);
+			}
+			Error::from(err)
+		})
 	}
 
 	pub(crate) fn get_new_address(&self) -> Result<bitcoin::Address, Error> {
@@ -441,6 +756,24 @@ impl Wallet {
 		self.get_balances(total_anchor_channels_reserve_sats).map(|(_, s)| s)
 	}
 
+	/// Returns the value of our confirmed, unspent outputs, the only ones coin selection for a
+	/// splice may spend.
+	///
+	/// Unlike [`Self::get_spendable_amount_sats`], this leaves out unconfirmed change.
+	/// Returns our confirmed funds, other than outputs that cost more to spend than they hold at
+	/// `fee_rate`, which can't pay for an anchor channel's fee-bumps at that fee rate either.
+	pub(crate) fn get_economical_confirmed_amount_sats(&self, fee_rate: FeeRate) -> u64 {
+		let locked_wallet = self.inner.lock().unwrap();
+		let uneconomical_sats = locked_wallet
+			.list_unspent()
+			.filter(|utxo| {
+				utxo.chain_position.is_confirmed()
+					&& !is_economical_input(utxo.txout.value, fee_rate)
+			})
+			.fold(0u64, |sum, utxo| sum.saturating_add(utxo.txout.value.to_sat()));
+		locked_wallet.balance().confirmed.to_sat().saturating_sub(uneconomical_sats)
+	}
+
 	pub(crate) fn list_utxos(&self) -> Result<Vec<crate::WalletUtxo>, Error> {
 		let locked_wallet = self.inner.lock().unwrap();
 		let network = self.config.network;
@@ -485,7 +818,6 @@ impl Wallet {
 			let mut locked_wallet = self.inner.lock().unwrap();
 
 			// Prepare the tx_builder. We properly check the reserve requirements (again) further down.
-			const DUST_LIMIT_SATS: u64 = 546;
 			let mut tx_builder = match send_amount {
 				OnchainSendAmount::ExactRetainingReserve { amount_sats, .. } => {
 					let mut tx_builder = locked_wallet.build_tx();
@@ -496,34 +828,36 @@ impl Wallet {
 				OnchainSendAmount::AllRetainingReserve { cur_anchor_reserve_sats }
 					if cur_anchor_reserve_sats > DUST_LIMIT_SATS =>
 				{
-					let change_address_info = locked_wallet.peek_address(KeychainKind::Internal, 0);
 					let balance = locked_wallet.balance();
+					let trusted_spendable_sats = balance.trusted_spendable().to_sat();
 					let spendable_amount_sats = self
 						.get_balances_inner(balance, cur_anchor_reserve_sats)
 						.map(|(_, s)| s)
 						.unwrap_or(0);
-					let tmp_tx = {
-						let mut tmp_tx_builder = locked_wallet.build_tx();
-						tmp_tx_builder
-							.drain_wallet()
-							.drain_to(address.script_pubkey())
-							.add_recipient(
-								change_address_info.address.script_pubkey(),
-								Amount::from_sat(cur_anchor_reserve_sats),
-							)
-							.fee_rate(fee_rate);
-						match tmp_tx_builder.finish() {
-							Ok(psbt) => psbt.unsigned_tx,
-							Err(err) => {
-								log_error!(
-									self.logger,
-									"Failed to create temporary transaction: {}",
-									err
-								);
-								return Err(err.into());
-							},
-						}
+					// From given UTXOs, keep back only the part of the reserve the rest of our
+					// funds don't cover.
+					let reserve_sats = match utxos {
+						None => cur_anchor_reserve_sats,
+						Some(ref selected_utxos) => {
+							let rest_sats =
+								trusted_spendable_sats.saturating_sub(trusted_utxos_sats(
+									&locked_wallet.list_unspent().collect::<Vec<_>>(),
+									selected_utxos,
+								));
+							cur_anchor_reserve_sats.saturating_sub(rest_sats)
+						},
 					};
+					let drain_script = address.script_pubkey();
+					let tmp_tx = self
+						.build_reserve_retaining_drain_psbt(
+							&mut locked_wallet,
+							drain_script.clone(),
+							reserve_sats,
+							fee_rate,
+							utxos.as_deref(),
+							&[],
+						)?
+						.unsigned_tx;
 
 					let estimated_tx_fee = locked_wallet.calculate_fee(&tmp_tx).map_err(|e| {
 						log_error!(
@@ -534,15 +868,17 @@ impl Wallet {
 						e
 					})?;
 
-					// Note we intentionally don't `cancel_tx` the temporary transaction: draining
-					// to a fixed script means BDK neither reserves a change address nor locks
-					// inputs for it. Cancelling it would instead clear the usage mark on the
-					// anchor reserve placeholder address, which a pending transaction may have
-					// reserved as its change address, leading to address reuse.
-
-					let estimated_spendable_amount = Amount::from_sat(
-						spendable_amount_sats.saturating_sub(estimated_tx_fee.to_sat()),
-					);
+					// From given UTXOs, send what the drain of just them sends.
+					let estimated_spendable_amount = match utxos {
+						None => Amount::from_sat(
+							spendable_amount_sats.saturating_sub(estimated_tx_fee.to_sat()),
+						),
+						Some(_) => tmp_tx
+							.output
+							.iter()
+							.find(|output| output.script_pubkey == drain_script)
+							.map_or(Amount::ZERO, |output| output.value),
+					};
 
 					if estimated_spendable_amount == Amount::ZERO {
 						log_error!(self.logger,
@@ -701,9 +1037,11 @@ impl Wallet {
 		Ok(txid)
 	}
 
+	/// Returns the selected inputs along with their total value, or [`Error::InsufficientFunds`] if
+	/// our confirmed UTXOs can't cover `must_pay_to` plus the fee at `fee_rate`.
 	pub(crate) fn select_confirmed_utxos(
 		&self, must_spend: Vec<Input>, must_pay_to: &[TxOut], fee_rate: FeeRate,
-	) -> Result<Vec<FundingTxInput>, ()> {
+	) -> Result<(Vec<FundingTxInput>, u64), Error> {
 		let mut locked_wallet = self.inner.lock().unwrap();
 		debug_assert!(matches!(
 			locked_wallet.public_descriptor(KeychainKind::External),
@@ -723,32 +1061,52 @@ impl Wallet {
 				..Default::default()
 			};
 			let weight = Weight::from_wu(input.satisfaction_weight);
-			tx_builder.add_foreign_utxo(input.outpoint, psbt_input, weight).map_err(|_| ())?;
+			tx_builder
+				.add_foreign_utxo(input.outpoint, psbt_input, weight)
+				.map_err(|_| Error::OnchainTxCreationFailed)?;
 		}
 
 		for output in must_pay_to {
 			tx_builder.add_recipient(output.script_pubkey.clone(), output.value);
 		}
 
+		// This transaction only picks the inputs, so send its change to a dummy script of the size
+		// of ours. Change to our wallet would reveal and mark used the next change address each
+		// time, refused splices included, eventually past the gap a restore scans.
+		tx_builder.drain_to(ScriptBuf::new_p2wpkh(&WPubkeyHash::all_zeros()));
 		tx_builder.fee_rate(fee_rate);
 		tx_builder.exclude_unconfirmed();
 
-		tx_builder
+		let (inputs, input_values_sats): (Vec<_>, Vec<_>) = tx_builder
 			.finish()
 			.map_err(|e| {
 				log_error!(self.logger, "Failed to select confirmed UTXOs: {}", e);
+				Error::from(e)
 			})?
 			.unsigned_tx
 			.input
 			.iter()
 			.filter(|txin| must_spend.iter().all(|input| input.outpoint != txin.previous_output))
-			.filter_map(|txin| {
-				locked_wallet
-					.tx_details(txin.previous_output.txid)
-					.map(|tx_details| tx_details.tx.deref().clone())
-					.map(|prevtx| FundingTxInput::new_p2wpkh(prevtx, txin.previous_output.vout))
+			.map(|txin| {
+				let tx_details =
+					locked_wallet.tx_details(txin.previous_output.txid).ok_or_else(|| {
+						log_error!(
+							self.logger,
+							"Failed to select confirmed UTXOs: missing parent transaction of {}",
+							txin.previous_output
+						);
+					})?;
+				let prevtx = tx_details.tx.deref().clone();
+				let vout = txin.previous_output.vout;
+				let value_sats = prevtx.output.get(vout as usize).map_or(0, |o| o.value.to_sat());
+				FundingTxInput::new_p2wpkh(prevtx, vout).map(|input| (input, value_sats))
 			})
 			.collect::<Result<Vec<_>, ()>>()
+			.map_err(|()| Error::OnchainTxCreationFailed)?
+			.into_iter()
+			.unzip();
+
+		Ok((inputs, input_values_sats.into_iter().sum()))
 	}
 
 	fn list_confirmed_utxos_inner(&self) -> Result<Vec<Utxo>, ()> {
@@ -1205,5 +1563,112 @@ impl ChangeDestinationSource for WalletKeysManager {
 				.map(|addr| addr.script_pubkey())
 				.map_err(|_| ())
 		})
+	}
+}
+
+/// Returns whether `utxo` is an unconfirmed output we didn't create, such as an incoming deposit,
+/// which our spendable balance leaves out.
+fn is_untrusted_pending(utxo: &LocalOutput) -> bool {
+	utxo.keychain == KeychainKind::External && !utxo.chain_position.is_confirmed()
+}
+
+/// Returns the outputs among `unspent` we leave out when funding a channel from any of our funds:
+/// unconfirmed ones we didn't create, which our spendable balance leaves out, and ones that cost
+/// more to spend than they hold at `fee_rate`, which coin selection leaves out too.
+fn funding_excluded_outpoints(unspent: &[LocalOutput], fee_rate: FeeRate) -> Vec<OutPoint> {
+	unspent
+		.iter()
+		.filter(|utxo| {
+			is_untrusted_pending(utxo) || !is_economical_input(utxo.txout.value, fee_rate)
+		})
+		.map(|utxo| utxo.outpoint)
+		.collect()
+}
+
+/// Returns what the outputs among `unspent` that cost more to spend than they hold at `fee_rate`
+/// add to our spendable balance. They can't pay for an anchor channel's fee-bumps at that fee rate.
+fn uneconomical_spendable_sats(unspent: &[LocalOutput], fee_rate: FeeRate) -> u64 {
+	unspent
+		.iter()
+		.filter(|utxo| {
+			!is_untrusted_pending(utxo) && !is_economical_input(utxo.txout.value, fee_rate)
+		})
+		.fold(0u64, |sum, utxo| sum.saturating_add(utxo.txout.value.to_sat()))
+}
+
+/// Returns what the given `utxos` hold that our spendable balance counts: all but unconfirmed
+/// deposits.
+fn trusted_utxos_sats(unspent: &[LocalOutput], utxos: &[OutPoint]) -> u64 {
+	let utxos: HashSet<&OutPoint> = utxos.iter().collect();
+	unspent
+		.iter()
+		.filter(|utxo| utxos.contains(&utxo.outpoint) && !is_untrusted_pending(utxo))
+		.fold(0u64, |sum, utxo| sum.saturating_add(utxo.txout.value.to_sat()))
+}
+
+/// Returns what the given `utxos` hold, and the part of it our spendable funds for a funding
+/// transaction at `fee_rate` count: outputs that aren't unconfirmed deposits and that are worth
+/// more than spending them costs.
+fn given_utxos_sats(unspent: &[LocalOutput], utxos: &[OutPoint], fee_rate: FeeRate) -> (u64, u64) {
+	let utxos: HashSet<&OutPoint> = utxos.iter().collect();
+	let mut given_sats = 0u64;
+	let mut given_spendable_sats = 0u64;
+	for utxo in unspent.iter().filter(|utxo| utxos.contains(&utxo.outpoint)) {
+		let value_sats = utxo.txout.value.to_sat();
+		given_sats = given_sats.saturating_add(value_sats);
+		if !is_untrusted_pending(utxo) && is_economical_input(utxo.txout.value, fee_rate) {
+			given_spendable_sats = given_spendable_sats.saturating_add(value_sats);
+		}
+	}
+	(given_sats, given_spendable_sats)
+}
+
+/// The script a dry-run funding transaction sends its change to: a dummy P2WPKH script of the
+/// size of our change scripts, so building it doesn't reveal and mark used a change address.
+fn dry_run_change_script() -> ScriptBuf {
+	ScriptBuf::new_p2wpkh(&WPubkeyHash::all_zeros())
+}
+
+/// Drops the pending fundings whose inputs our wallet no longer holds unspent: their funding
+/// transaction is in our wallet now, so our balance already counts what it takes, or the inputs
+/// were spent otherwise and that funding can't be built anymore.
+fn prune_spent_fundings(unspent: &[LocalOutput], fundings: &mut HashMap<u128, PendingFunding>) {
+	let unspent: HashSet<&OutPoint> = unspent.iter().map(|utxo| &utxo.outpoint).collect();
+	fundings.retain(|_, funding| {
+		funding.utxos.as_ref().map_or(true, |utxos| utxos.iter().all(|utxo| unspent.contains(utxo)))
+	});
+}
+
+/// Returns the inputs of the channels we're opening, which other opens must not select, and the
+/// sum of what their funding transactions take from our wallet.
+fn held_funding_inputs(fundings: &HashMap<u128, PendingFunding>) -> (HashSet<OutPoint>, u64) {
+	let inputs = fundings.values().filter_map(|funding| funding.utxos.as_ref()).flatten().copied();
+	let spend_sats =
+		fundings.values().fold(0u64, |sum, funding| sum.saturating_add(funding.wallet_spend_sats));
+	(inputs.collect(), spend_sats)
+}
+
+/// Returns whether an output of ours holding `value` is worth more than spending it costs at
+/// `fee_rate`.
+fn is_economical_input(value: Amount, fee_rate: FeeRate) -> bool {
+	fee_rate.fee_wu(Weight::from_wu(P2WPKH_INPUT_WEIGHT)).map_or(false, |cost| value > cost)
+}
+
+#[cfg(test)]
+mod tests {
+	use bitcoin::{Amount, FeeRate};
+
+	use super::is_economical_input;
+
+	#[test]
+	fn an_input_is_economical_only_above_its_spend_cost() {
+		// 272 WU at 12,500 sat/kW (50 sat/vB) costs 3,400 sats.
+		let fee_rate = FeeRate::from_sat_per_kwu(12_500);
+		assert!(!is_economical_input(Amount::from_sat(2_000), fee_rate));
+		assert!(!is_economical_input(Amount::from_sat(3_400), fee_rate));
+		assert!(is_economical_input(Amount::from_sat(3_401), fee_rate));
+		// At 253 sat/kW, it costs 68.816 sats, rounded up.
+		assert!(!is_economical_input(Amount::from_sat(69), FeeRate::from_sat_per_kwu(253)));
+		assert!(is_economical_input(Amount::from_sat(546), FeeRate::from_sat_per_kwu(253)));
 	}
 }
