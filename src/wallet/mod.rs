@@ -501,22 +501,16 @@ impl Wallet {
 
 		let mut amount_sats = match amount {
 			FundingAmount::Exact { amount_sats } => amount_sats,
-			// From given UTXOs, the most they fund. The rest of our funds may keep the reserve.
-			FundingAmount::Max => match utxos {
-				None => self.get_max_funding_amount(
+			FundingAmount::Max => {
+				// From given UTXOs, the most they fund. The rest of our funds may keep the reserve.
+				let reserve_sats = if utxos.is_some() { 0 } else { total_anchor_reserve_sats };
+				self.get_max_funding_amount(
 					&mut locked_wallet,
-					total_anchor_reserve_sats,
+					reserve_sats,
 					fee_rate,
-					None,
+					utxos,
 					&excluded_outpoints,
-				)?,
-				Some(utxos) => self.get_max_funding_amount(
-					&mut locked_wallet,
-					0,
-					fee_rate,
-					Some(utxos),
-					&excluded_outpoints,
-				)?,
+				)?
 			},
 		};
 
