@@ -171,14 +171,16 @@ pub(crate) const P2WPKH_OUTPUT_WEIGHT: u64 = (8 + 1 + 22) * WITNESS_SCALE_FACTOR
 const MAX_DUST_LIMIT_SATS: u64 = 546;
 
 /// The weight of a splice transaction we pay for as its initiator, besides our own inputs and
-/// outputs, with our signatures at their largest size: its common fields, the input spending the
-/// current funding output and the new funding output.
+/// outputs, as LDK counts it: its common fields, the input spending the current funding output and
+/// the new funding output.
 const SPLICE_INITIATOR_WEIGHT: u64 = {
 	// Version, locktime, input count and output count, plus the segwit marker and flag.
 	const COMMON_FIELDS_WEIGHT: u64 = (4 + 4 + 1 + 1) * WITNESS_SCALE_FACTOR as u64 + 2;
-	// Outpoint, sequence and an empty script_sig, plus the 2-of-2 multisig witness.
+	// Outpoint, sequence and an empty script_sig, plus the 2-of-2 multisig witness. LDK grinds our
+	// signature to low R (its `grind_signatures` feature, on by default and in our build), so
+	// `estimate_v2_funding_transaction_fee` counts the witness 1 WU smaller, and so do we.
 	const FUNDING_INPUT_WEIGHT: u64 =
-		(32 + 4 + 4 + 1) * WITNESS_SCALE_FACTOR as u64 + FUNDING_TRANSACTION_WITNESS_WEIGHT;
+		(32 + 4 + 4 + 1) * WITNESS_SCALE_FACTOR as u64 + FUNDING_TRANSACTION_WITNESS_WEIGHT - 1;
 	// Value, script length and a P2WSH script.
 	const FUNDING_OUTPUT_WEIGHT: u64 = (8 + 1 + 34) * WITNESS_SCALE_FACTOR as u64;
 
@@ -312,14 +314,14 @@ mod tests {
 
 	#[test]
 	fn splice_out_fee_covers_our_share_of_the_splice_transaction() {
-		// We pay for 598 WU of the splice transaction, plus our own output.
+		// We pay for 597 WU of the splice transaction, plus our own output.
 		let p2wpkh_output = TxOut {
 			value: Amount::from_sat(100_000),
 			script_pubkey: ScriptBuf::new_p2wpkh(&WPubkeyHash::all_zeros()),
 		};
 		assert_eq!(p2wpkh_output.weight().to_wu(), 124);
-		// 722 WU at 2,500 sat/kW is 1,805 sats, and at 253 sat/kW 182.666 sats, rounded up.
-		assert_eq!(splice_out_fee_sats(&p2wpkh_output, 2_500), 1_805);
+		// 721 WU at 2,500 sat/kW is 1,802.5 sats, and at 253 sat/kW 182.413 sats, rounded up.
+		assert_eq!(splice_out_fee_sats(&p2wpkh_output, 2_500), 1_803);
 		assert_eq!(splice_out_fee_sats(&p2wpkh_output, 253), 183);
 
 		let p2wsh_output = TxOut {
@@ -327,35 +329,35 @@ mod tests {
 			script_pubkey: ScriptBuf::new_p2wsh(&WScriptHash::all_zeros()),
 		};
 		assert_eq!(p2wsh_output.weight().to_wu(), 172);
-		assert_eq!(splice_out_fee_sats(&p2wsh_output, 2_500), 1_925);
+		assert_eq!(splice_out_fee_sats(&p2wsh_output, 2_500), 1_923);
 	}
 
 	#[test]
 	fn splice_weights() {
 		assert_eq!(P2WPKH_INPUT_WEIGHT, 272);
 		assert_eq!(P2WPKH_OUTPUT_WEIGHT, 124);
-		// The common fields, the shared input with its 2-of-2 multisig witness, and the P2WSH
-		// funding output.
-		assert_eq!(SPLICE_INITIATOR_WEIGHT, 42 + 384 + 172);
+		// The common fields, the shared input with its 2-of-2 multisig witness (1 WU less for a
+		// low-R signature), and the P2WSH funding output.
+		assert_eq!(SPLICE_INITIATOR_WEIGHT, 42 + 383 + 172);
 	}
 
 	#[test]
 	fn splice_in_max_wallet_spend_covers_change_kept() {
-		// 598 WU plus 272 WU per input is 870 WU, or 870 sats at 1,000 sat/kW. On top, the change
+		// 597 WU plus 272 WU per input is 869 WU, or 869 sats at 1,000 sat/kW. On top, the change
 		// output's 124 WU and the 546 sat dust limit.
 		assert_eq!(
 			splice_in_max_wallet_spend_sats(100_000, 1, 50_000, 1_000),
-			50_000 + 870 + 124 + 546
+			50_000 + 869 + 124 + 546
 		);
 		// A second input adds its own 272 WU.
 		assert_eq!(
 			splice_in_max_wallet_spend_sats(100_000, 2, 50_000, 1_000),
-			50_000 + 1_142 + 124 + 546
+			50_000 + 1_141 + 124 + 546
 		);
-		// 870 WU at 253 sat/kW is 220.11 sats, and 124 WU 31.372 sats, both rounded up.
+		// 869 WU at 253 sat/kW is 219.857 sats, and 124 WU 31.372 sats, both rounded up.
 		assert_eq!(
 			splice_in_max_wallet_spend_sats(100_000, 1, 50_000, 253),
-			50_000 + 221 + 32 + 546
+			50_000 + 220 + 32 + 546
 		);
 	}
 
