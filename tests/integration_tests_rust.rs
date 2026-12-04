@@ -1158,6 +1158,55 @@ async fn onchain_send_receive() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn onchain_send_all_from_utxos_retains_reserve_from_the_rest() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::Esplora(&electrsd);
+	let (node_a, node_b) = setup_two_nodes(&chain_source, false, true, false);
+
+	// Node A holds two outputs; node B funds an anchor channel to it, so node A keeps a reserve.
+	let utxo_sat = 100_000;
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![
+			node_a.onchain_payment().new_address().unwrap(),
+			node_a.onchain_payment().new_address().unwrap(),
+			node_b.onchain_payment().new_address().unwrap(),
+		],
+		Amount::from_sat(utxo_sat),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	open_channel(&node_b, &node_a, 50_000, false, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+	assert_eq!(node_a.list_balances().total_anchor_channels_reserve_sats, 25_000);
+
+	// The other output covers the reserve, so all of the given one can be sent.
+	let utxo = node_a.onchain_payment().list_utxos().unwrap().into_iter().next().unwrap();
+	let outpoint = OutPoint { txid: Txid::from_str(&utxo.txid).unwrap(), vout: utxo.vout };
+	let addr_b = node_b.onchain_payment().new_address().unwrap();
+	let txid = node_a
+		.onchain_payment()
+		.send_all_to_address_with_utxos(&addr_b, true, vec![outpoint], None)
+		.unwrap();
+	wait_for_tx(&electrsd.client, txid).await;
+	let tx = electrsd.client.transaction_get(&txid).unwrap();
+	assert_eq!(tx.input.len(), 1);
+	assert_eq!(tx.input[0].previous_output, outpoint);
+	assert_eq!(tx.output.len(), 1);
+	assert!(tx.output[0].value.to_sat() > utxo_sat - 1_000);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn onchain_send_all_retains_reserve() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = TestChainSource::Esplora(&electrsd);

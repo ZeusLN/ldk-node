@@ -832,17 +832,29 @@ impl Wallet {
 					if cur_anchor_reserve_sats > DUST_LIMIT_SATS =>
 				{
 					let balance = locked_wallet.balance();
+					let trusted_spendable_sats = balance.trusted_spendable().to_sat();
 					let spendable_amount_sats = self
 						.get_balances_inner(balance, cur_anchor_reserve_sats)
 						.map(|(_, s)| s)
 						.unwrap_or(0);
+					// From given UTXOs, keep back only the part of the reserve the rest of our
+					// funds don't cover.
+					let reserve_sats = match utxos {
+						None => cur_anchor_reserve_sats,
+						Some(ref selected_utxos) => {
+							let rest_sats = trusted_spendable_sats
+								.saturating_sub(trusted_utxos_sats(&locked_wallet, selected_utxos));
+							cur_anchor_reserve_sats.saturating_sub(rest_sats)
+						},
+					};
+					let drain_script = address.script_pubkey();
 					let tmp_tx = self
 						.build_reserve_retaining_drain_psbt(
 							&mut locked_wallet,
-							address.script_pubkey(),
-							cur_anchor_reserve_sats,
+							drain_script.clone(),
+							reserve_sats,
 							fee_rate,
-							None,
+							utxos.as_deref(),
 							&[],
 						)?
 						.unsigned_tx;
@@ -856,9 +868,17 @@ impl Wallet {
 						e
 					})?;
 
-					let estimated_spendable_amount = Amount::from_sat(
-						spendable_amount_sats.saturating_sub(estimated_tx_fee.to_sat()),
-					);
+					// From given UTXOs, send what the drain of just them sends.
+					let estimated_spendable_amount = match utxos {
+						None => Amount::from_sat(
+							spendable_amount_sats.saturating_sub(estimated_tx_fee.to_sat()),
+						),
+						Some(_) => tmp_tx
+							.output
+							.iter()
+							.find(|output| output.script_pubkey == drain_script)
+							.map_or(Amount::ZERO, |output| output.value),
+					};
 
 					if estimated_spendable_amount == Amount::ZERO {
 						log_error!(self.logger,
@@ -1573,6 +1593,20 @@ fn funding_excluded_outpoints(
 		}
 	}
 	(excluded_outpoints, uneconomical_spendable_sats)
+}
+
+/// Returns what the given `utxos` hold that our spendable balance counts: all but unconfirmed
+/// deposits.
+fn trusted_utxos_sats(
+	locked_wallet: &PersistedWallet<KVStoreWalletPersister>, utxos: &[OutPoint],
+) -> u64 {
+	locked_wallet
+		.list_unspent()
+		.filter(|utxo| utxos.contains(&utxo.outpoint))
+		.filter(|utxo| {
+			utxo.keychain == KeychainKind::Internal || utxo.chain_position.is_confirmed()
+		})
+		.fold(0u64, |sum, utxo| sum.saturating_add(utxo.txout.value.to_sat()))
 }
 
 /// Returns what the given `utxos` hold, and the part of it our spendable funds for a funding
