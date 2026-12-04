@@ -528,8 +528,21 @@ impl Wallet {
 			.to_sat()
 			.saturating_sub(uneconomical_spendable_sats)
 			.saturating_sub(held_spend_sats);
-		// What the funding transaction may take from our wallet.
-		let available_sats = spendable_sats.saturating_sub(total_anchor_reserve_sats);
+		// What the funding transaction may take from our wallet. Given UTXOs are spent whole and
+		// the funding transaction returns their change to us, so they count in full, even an
+		// unconfirmed deposit or an output our spendable funds leave out, alongside the rest of
+		// our funds.
+		let available_sats = match utxos {
+			None => spendable_sats.saturating_sub(total_anchor_reserve_sats),
+			Some(utxos) => {
+				let (given_sats, given_spendable_sats) =
+					given_utxos_sats(&locked_wallet, utxos, fee_rate);
+				spendable_sats
+					.saturating_sub(given_spendable_sats)
+					.saturating_add(given_sats)
+					.saturating_sub(total_anchor_reserve_sats)
+			},
+		};
 
 		// Each attempt lowers the amount by what the previous one lacked. As the fee barely
 		// changes with it, the second attempt fits unless change appears or disappears.
@@ -1550,6 +1563,26 @@ fn funding_excluded_outpoints(
 		}
 	}
 	(excluded_outpoints, uneconomical_spendable_sats)
+}
+
+/// Returns what the given `utxos` hold, and the part of it our spendable funds for a funding
+/// transaction at `fee_rate` count: outputs that aren't unconfirmed deposits and that are worth
+/// more than spending them costs.
+fn given_utxos_sats(
+	locked_wallet: &PersistedWallet<KVStoreWalletPersister>, utxos: &[OutPoint], fee_rate: FeeRate,
+) -> (u64, u64) {
+	let mut given_sats = 0u64;
+	let mut given_spendable_sats = 0u64;
+	for utxo in locked_wallet.list_unspent().filter(|utxo| utxos.contains(&utxo.outpoint)) {
+		let value_sats = utxo.txout.value.to_sat();
+		given_sats = given_sats.saturating_add(value_sats);
+		let untrusted_pending =
+			utxo.keychain == KeychainKind::External && !utxo.chain_position.is_confirmed();
+		if !untrusted_pending && is_economical_input(utxo.txout.value, fee_rate) {
+			given_spendable_sats = given_spendable_sats.saturating_add(value_sats);
+		}
+	}
+	(given_sats, given_spendable_sats)
 }
 
 /// The script a dry-run funding transaction sends its change to: a dummy P2WPKH script of the

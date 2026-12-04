@@ -514,6 +514,74 @@ async fn open_channel_fund_max_from_utxos_leaves_change_for_the_reserve() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn open_channel_with_utxos_counts_a_given_unconfirmed_deposit() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::Esplora(&electrsd);
+	let (node_a, node_b) = setup_two_nodes(&chain_source, false, true, false);
+
+	// Node A's confirmed funds cover the 25,000 sat reserve of a new anchor channel, but not the
+	// channel. An incoming deposit that hasn't confirmed yet funds it, and its change returns to us.
+	let confirmed_sat = 30_000;
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![node_a.onchain_payment().new_address().unwrap()],
+		Amount::from_sat(confirmed_sat),
+	)
+	.await;
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![node_b.onchain_payment().new_address().unwrap()],
+		Amount::from_sat(1_000_000),
+	)
+	.await;
+	let deposit_sat = 1_000_000;
+	let deposit_txid = distribute_funds_unconfirmed(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![node_a.onchain_payment().new_address().unwrap()],
+		Amount::from_sat(deposit_sat),
+	)
+	.await;
+	wait_for_tx(&electrsd.client, deposit_txid).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	assert_eq!(node_a.list_balances().spendable_onchain_balance_sats, confirmed_sat);
+
+	let utxo = node_a
+		.onchain_payment()
+		.list_utxos()
+		.unwrap()
+		.into_iter()
+		.find(|utxo| Txid::from_str(&utxo.txid).unwrap() == deposit_txid)
+		.unwrap();
+	let outpoint = OutPoint { txid: deposit_txid, vout: utxo.vout };
+
+	let address_b = node_b.listening_addresses().unwrap().first().unwrap().clone();
+	let channel_amount_sat = 990_000;
+	node_a
+		.open_channel_with_utxos(
+			node_b.node_id(),
+			address_b,
+			channel_amount_sat,
+			None,
+			None,
+			vec![outpoint],
+		)
+		.unwrap();
+	let funding_txo = expect_channel_pending_event!(node_a, node_b.node_id());
+	expect_channel_pending_event!(node_b, node_a.node_id());
+	wait_for_tx(&electrsd.client, funding_txo.txid).await;
+	let funding_tx = electrsd.client.transaction_get(&funding_txo.txid).unwrap();
+	assert_eq!(funding_tx.input.len(), 1);
+	assert_eq!(funding_tx.input[0].previous_output, outpoint);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn open_channel_with_utxos_fee_must_fit_the_utxos() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = TestChainSource::Esplora(&electrsd);
