@@ -51,7 +51,6 @@ use crate::runtime::Runtime;
 use crate::types::{
 	Broadcaster, ChannelManager, DynStore, KeysManager, LiquidityManager, PeerManager, Wallet,
 };
-use crate::wallet::PendingFunding;
 use crate::{
 	new_channel_anchor_reserve_sats, total_anchor_channels_reserve_sats, Config, Error,
 	FundingAmount,
@@ -810,7 +809,8 @@ where
 					self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
 				if self
 					.wallet
-					.check_funds_for_new_channel(
+					.reserve_funds_for_new_channel(
+						user_channel_id,
 						FundingAmount::Exact { amount_sats: channel_amount_sats },
 						total_anchor_channels_reserve_sats(&self.channel_manager, &self.config),
 						new_channel_anchor_reserve_sats(
@@ -845,12 +845,6 @@ where
 				// TODO: revisit this decision eventually.
 				config.channel_config.forwarding_fee_base_msat = 0;
 				config.channel_config.forwarding_fee_proportional_millionths = 0;
-
-				// The funding transaction is built at the fee rate the funds were checked at.
-				self.wallet.set_pending_funding(
-					user_channel_id,
-					PendingFunding { fee_rate: funding_fee_rate, utxos: None },
-				);
 
 				match self.channel_manager.create_channel(
 					their_network_key,

@@ -5,7 +5,7 @@
 // http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
 // accordance with one or both of these licenses.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::ops::Deref;
 use std::pin::Pin;
@@ -13,7 +13,6 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 use bdk_chain::spk_client::{FullScanRequest, SyncRequest};
-use bdk_wallet::coin_selection::LargestFirstCoinSelection;
 use bdk_wallet::descriptor::ExtendedDescriptor;
 #[allow(deprecated)]
 use bdk_wallet::SignOptions;
@@ -76,8 +75,9 @@ pub(crate) struct Wallet {
 	payment_store: Arc<PaymentStore>,
 	config: Arc<Config>,
 	logger: Arc<Logger>,
-	// What the funding transaction of each pending channel open is built with, by
-	// `user_channel_id`.
+	// What the funding transaction of each channel we're opening is built with, by
+	// `user_channel_id`. An entry stays until our wallet sees its inputs spent, or the channel
+	// closes, so later opens don't select those inputs or count the funds they take.
 	pending_fundings: Mutex<HashMap<u128, PendingFunding>>,
 }
 
@@ -85,8 +85,11 @@ pub(crate) struct Wallet {
 pub(crate) struct PendingFunding {
 	/// The fee rate the funds for the open were checked at.
 	pub(crate) fee_rate: FeeRate,
-	/// The UTXOs to fund the channel from, if given.
+	/// The inputs the funding transaction spends: the ones the funds check selected, or the
+	/// UTXOs given for the open. `None` only for an amount too small for any channel.
 	pub(crate) utxos: Option<Vec<OutPoint>>,
+	/// What the funding transaction takes from our wallet, the amount plus the fee.
+	pub(crate) wallet_spend_sats: u64,
 }
 
 impl Wallet {
@@ -267,34 +270,39 @@ impl Wallet {
 
 	/// Sets what the funding transaction of the channel with `user_channel_id` is built with. Set
 	/// before the channel is created, so it's in place for its funding transaction.
-	pub(crate) fn set_pending_funding(&self, user_channel_id: u128, funding: PendingFunding) {
-		self.pending_fundings.lock().unwrap().insert(user_channel_id, funding);
-	}
-
 	/// Drops what was set for the funding transaction of the channel with `user_channel_id`, for a
 	/// channel that won't be funded.
 	pub(crate) fn remove_pending_funding(&self, user_channel_id: u128) {
 		self.pending_fundings.lock().unwrap().remove(&user_channel_id);
 	}
 
-	/// Builds the funding transaction of the channel with `user_channel_id` with what was set for
-	/// it, or else from any of our funds at our [`ConfirmationTarget::ChannelFunding`] estimate.
+	/// Builds the funding transaction of the channel with `user_channel_id` from the inputs its
+	/// funds check selected, at the fee rate it was checked at, or else from any of our funds at
+	/// our [`ConfirmationTarget::ChannelFunding`] estimate.
+	///
+	/// The entry for the channel stays until our wallet sees its inputs spent, see
+	/// [`Self::reserve_funds_for_new_channel`].
 	#[allow(deprecated)]
 	pub(crate) fn create_funding_transaction(
 		&self, output_script: ScriptBuf, amount: Amount, user_channel_id: u128, locktime: LockTime,
 	) -> Result<Transaction, Error> {
-		let (fee_rate, utxos) = match self.pending_fundings.lock().unwrap().remove(&user_channel_id)
-		{
-			Some(PendingFunding { fee_rate, utxos }) => (fee_rate, utxos),
-			None => {
-				(self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding), None)
-			},
-		};
-
 		let mut locked_wallet = self.inner.lock().unwrap();
-		let excluded_outpoints = match utxos {
-			None => funding_excluded_outpoints(&locked_wallet, fee_rate).0,
-			Some(_) => Vec::new(),
+		let (fee_rate, utxos, excluded_outpoints) = {
+			let locked_fundings = self.pending_fundings.lock().unwrap();
+			match locked_fundings.get(&user_channel_id) {
+				Some(PendingFunding { fee_rate, utxos: Some(utxos), .. }) => {
+					(*fee_rate, Some(utxos.clone()), Vec::new())
+				},
+				funding => {
+					let fee_rate = funding.map(|f| f.fee_rate).unwrap_or_else(|| {
+						self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding)
+					});
+					let mut excluded_outpoints =
+						funding_excluded_outpoints(&locked_wallet, fee_rate).0;
+					excluded_outpoints.extend(held_funding_inputs(&locked_fundings).0);
+					(fee_rate, None, excluded_outpoints)
+				},
+			}
 		};
 		let mut psbt = self.build_funding_psbt(
 			&mut locked_wallet,
@@ -337,7 +345,7 @@ impl Wallet {
 	/// Estimates the maximum amount a channel funding transaction at `fee_rate` could fund while
 	/// retaining `cur_anchor_reserve_sats`, by draining our funds. The funding transaction for that
 	/// amount pays the reserve as change instead, which can make its fee differ slightly, so
-	/// [`Self::check_funds_for_new_channel`] checks the actual one.
+	/// [`Self::reserve_funds_for_new_channel`] checks the actual one.
 	///
 	/// If `utxos` is given, the transaction spends exactly those, as a funding transaction built
 	/// from them does. Otherwise it may spend any of our outputs except `excluded_outpoints`, see
@@ -445,27 +453,50 @@ impl Wallet {
 	/// Checks that we can fund a new channel with `amount` at `fee_rate`, from `utxos` if given,
 	/// and returns the channel's amount. Fails with [`Error::InsufficientFunds`] otherwise.
 	///
-	/// The check builds the funding transaction as [`Self::create_funding_transaction`] will, so
-	/// what it takes from our wallet, the amount plus the fee, including any change too small to
-	/// keep, is what the real one takes. What's left of our spendable funds, other than outputs
-	/// that cost more to spend than they hold, then has to cover the anchor reserve of our existing
-	/// channels, `cur_anchor_reserve_sats`, and of the new one, `new_channel_reserve_sats`.
+	/// The check builds the funding transaction as a dry run, so what it takes from our wallet, the
+	/// amount plus the fee, including any change too small to keep, is what the real one takes.
+	/// What's left of our spendable funds, other than outputs that cost more to spend than they
+	/// hold and what other channels we're opening take, then has to cover the anchor reserve of
+	/// our existing channels, `cur_anchor_reserve_sats`, and of the new one,
+	/// `new_channel_reserve_sats`.
+	///
+	/// If it passes, the inputs the dry run selected are set aside for the channel with
+	/// `user_channel_id`, and [`Self::create_funding_transaction`] spends exactly those. Other opens
+	/// don't select them until our wallet sees them spent or the channel closes, so two opens
+	/// can't both count the same funds.
 	///
 	/// For [`FundingAmount::Max`], it starts from the estimate of `get_max_funding_amount` and
 	/// lowers it by whatever the funding transaction for it still lacks, until one fits.
-	pub(crate) fn check_funds_for_new_channel(
-		&self, amount: FundingAmount, cur_anchor_reserve_sats: u64, new_channel_reserve_sats: u64,
-		fee_rate: FeeRate, utxos: Option<&[OutPoint]>,
+	pub(crate) fn reserve_funds_for_new_channel(
+		&self, user_channel_id: u128, amount: FundingAmount, cur_anchor_reserve_sats: u64,
+		new_channel_reserve_sats: u64, fee_rate: FeeRate, utxos: Option<&[OutPoint]>,
 	) -> Result<u64, Error> {
 		let total_anchor_reserve_sats =
 			cur_anchor_reserve_sats.saturating_add(new_channel_reserve_sats);
 
 		let mut locked_wallet = self.inner.lock().unwrap();
+		let mut locked_fundings = self.pending_fundings.lock().unwrap();
+		prune_spent_fundings(&locked_wallet, &mut locked_fundings);
+		let (held_inputs, held_spend_sats) = held_funding_inputs(&locked_fundings);
+		if let Some(utxos) = utxos {
+			if let Some(held) = utxos.iter().find(|utxo| held_inputs.contains(utxo)) {
+				log_error!(
+					self.logger,
+					"Unable to create channel: UTXO {} already funds another channel we're opening",
+					held,
+				);
+				return Err(Error::InsufficientFunds);
+			}
+		}
+
 		// Computed once for the estimate and every attempt below, as it walks the whole wallet.
 		let (excluded_outpoints, uneconomical_spendable_sats) =
 			funding_excluded_outpoints(&locked_wallet, fee_rate);
 		// Given UTXOs are spent as given.
-		let excluded_outpoints = if utxos.is_some() { Vec::new() } else { excluded_outpoints };
+		let excluded_outpoints = match utxos {
+			Some(_) => Vec::new(),
+			None => excluded_outpoints.into_iter().chain(held_inputs).collect(),
+		};
 
 		let mut amount_sats = match amount {
 			FundingAmount::Exact { amount_sats } => amount_sats,
@@ -488,12 +519,14 @@ impl Wallet {
 			},
 		};
 
-		// Outputs that cost more to spend than they hold can't cover the reserve.
+		// Outputs that cost more to spend than they hold can't cover the reserve, and funds other
+		// channels we're opening take aren't ours to spend.
 		let spendable_sats = locked_wallet
 			.balance()
 			.trusted_spendable()
 			.to_sat()
-			.saturating_sub(uneconomical_spendable_sats);
+			.saturating_sub(uneconomical_spendable_sats)
+			.saturating_sub(held_spend_sats);
 		// What the funding transaction may take from our wallet.
 		let available_sats = spendable_sats.saturating_sub(total_anchor_reserve_sats);
 
@@ -505,7 +538,15 @@ impl Wallet {
 				match amount {
 					// No funding output this small can be built, and LDK refuses a channel this
 					// small anyway, so leave it to `create_channel` to say so.
-					FundingAmount::Exact { .. } => return Ok(amount_sats),
+					FundingAmount::Exact { .. } => {
+						let funding = PendingFunding {
+							fee_rate,
+							utxos: utxos.map(|utxos| utxos.to_vec()),
+							wallet_spend_sats: 0,
+						};
+						locked_fundings.insert(user_channel_id, funding);
+						return Ok(amount_sats);
+					},
 					FundingAmount::Max => break,
 				}
 			}
@@ -541,6 +582,10 @@ impl Wallet {
 			})?;
 			let wallet_spend_sats = amount_sats.saturating_add(fee_sats.to_sat());
 			if wallet_spend_sats <= available_sats {
+				let inputs = psbt.unsigned_tx.input.iter().map(|input| input.previous_output);
+				let funding =
+					PendingFunding { fee_rate, utxos: Some(inputs.collect()), wallet_spend_sats };
+				locked_fundings.insert(user_channel_id, funding);
 				return Ok(amount_sats);
 			}
 
@@ -579,10 +624,7 @@ impl Wallet {
 		output_script: ScriptBuf, amount: Amount, fee_rate: FeeRate, locktime: LockTime,
 		utxos: Option<&[OutPoint]>, excluded_outpoints: &[OutPoint], dry_run: bool,
 	) -> Result<Psbt, Error> {
-		// BDK's default coin selection falls back to a random draw, so the funds check's dry run
-		// and the funding transaction could select different inputs and pay different fees.
-		// Selecting the largest outputs first picks the same ones from the same wallet.
-		let mut tx_builder = locked_wallet.build_tx().coin_selection(LargestFirstCoinSelection);
+		let mut tx_builder = locked_wallet.build_tx();
 		tx_builder.add_recipient(output_script, amount).fee_rate(fee_rate).nlocktime(locktime);
 		match utxos {
 			Some(utxos) => {
@@ -1486,6 +1528,29 @@ fn funding_excluded_outpoints(
 		}
 	}
 	(excluded_outpoints, uneconomical_spendable_sats)
+}
+
+/// Drops the pending fundings whose inputs our wallet no longer holds unspent: their funding
+/// transaction is in our wallet now, so our balance already counts what it takes, or the inputs
+/// were spent otherwise and that funding can't be built anymore.
+fn prune_spent_fundings(
+	locked_wallet: &PersistedWallet<KVStoreWalletPersister>,
+	fundings: &mut HashMap<u128, PendingFunding>,
+) {
+	let unspent: HashSet<OutPoint> =
+		locked_wallet.list_unspent().map(|utxo| utxo.outpoint).collect();
+	fundings.retain(|_, funding| {
+		funding.utxos.as_ref().map_or(true, |utxos| utxos.iter().all(|utxo| unspent.contains(utxo)))
+	});
+}
+
+/// Returns the inputs of the channels we're opening, which other opens must not select, and the
+/// sum of what their funding transactions take from our wallet.
+fn held_funding_inputs(fundings: &HashMap<u128, PendingFunding>) -> (HashSet<OutPoint>, u64) {
+	let inputs = fundings.values().filter_map(|funding| funding.utxos.as_ref()).flatten().copied();
+	let spend_sats =
+		fundings.values().fold(0u64, |sum, funding| sum.saturating_add(funding.wallet_spend_sats));
+	(inputs.collect(), spend_sats)
 }
 
 /// Returns whether an output of ours holding `value` is worth more than spending it costs at

@@ -173,7 +173,6 @@ use types::{
 pub use types::{
 	ChannelDetails, CustomTlvRecord, DynStore, PeerDetails, SyncAndAsyncKVStore, UserChannelId,
 };
-use wallet::PendingFunding;
 pub use {
 	bip39, bitcoin, lightning, lightning_invoice, lightning_liquidity, lightning_types, tokio,
 	vss_client,
@@ -1145,10 +1144,14 @@ impl Node {
 		let new_channel_reserve_sats =
 			new_channel_anchor_reserve_sats(&self.config, &init_features, &node_id);
 
+		let user_channel_id: u128 = rand::rng().random();
+
 		// Check funds availability after connection (includes anchor reserve and funding fee
-		// calculation). Funding with all of our funds still retains the anchor reserve, which we
-		// need to fee-bump our anchor channels' transactions on force-close.
-		let channel_amount_sats = self.wallet.check_funds_for_new_channel(
+		// calculation), and set the inputs aside for the funding transaction. Funding with all of
+		// our funds still retains the anchor reserve, which we need to fee-bump our anchor
+		// channels' transactions on force-close.
+		let channel_amount_sats = self.wallet.reserve_funds_for_new_channel(
+			user_channel_id,
 			channel_amount,
 			cur_anchor_reserve_sats,
 			new_channel_reserve_sats,
@@ -1176,12 +1179,6 @@ impl Node {
 		}
 
 		let push_msat = push_to_counterparty_msat.unwrap_or(0);
-		let user_channel_id: u128 = rand::rng().random();
-
-		self.wallet.set_pending_funding(
-			user_channel_id,
-			PendingFunding { fee_rate: funding_fee_rate, utxos },
-		);
 
 		match self.channel_manager.create_channel(
 			peer_info.node_id,
