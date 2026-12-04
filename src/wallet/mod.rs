@@ -763,8 +763,18 @@ impl Wallet {
 	/// splice may spend.
 	///
 	/// Unlike [`Self::get_spendable_amount_sats`], this leaves out unconfirmed change.
-	pub(crate) fn get_confirmed_amount_sats(&self) -> u64 {
-		self.inner.lock().unwrap().balance().confirmed.to_sat()
+	/// Returns our confirmed funds, other than outputs that cost more to spend than they hold at
+	/// `fee_rate`, which can't pay for an anchor channel's fee-bumps at that fee rate either.
+	pub(crate) fn get_economical_confirmed_amount_sats(&self, fee_rate: FeeRate) -> u64 {
+		let locked_wallet = self.inner.lock().unwrap();
+		let uneconomical_sats = locked_wallet
+			.list_unspent()
+			.filter(|utxo| {
+				utxo.chain_position.is_confirmed()
+					&& !is_economical_input(utxo.txout.value, fee_rate)
+			})
+			.fold(0u64, |sum, utxo| sum.saturating_add(utxo.txout.value.to_sat()));
+		locked_wallet.balance().confirmed.to_sat().saturating_sub(uneconomical_sats)
 	}
 
 	pub(crate) fn list_utxos(&self) -> Result<Vec<crate::WalletUtxo>, Error> {

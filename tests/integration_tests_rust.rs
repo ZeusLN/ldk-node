@@ -1962,6 +1962,71 @@ async fn splice_in_fee_does_not_spend_anchor_reserve() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn splice_in_reserve_leaves_out_uneconomical_outputs() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::Esplora(&electrsd);
+	let (node_a, node_b) = setup_two_nodes(&chain_source, false, true, false);
+
+	// Besides its main output, node B holds ten 3,000 sat outputs. At 50 sat/vB, spending one
+	// costs 3,400 sats, so they can't pay for the anchor channel's fee-bumps at that rate.
+	let main_sat = 1_000_000;
+	let small_sat = 3_000;
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![
+			node_a.onchain_payment().new_address().unwrap(),
+			node_b.onchain_payment().new_address().unwrap(),
+		],
+		Amount::from_sat(main_sat),
+	)
+	.await;
+	let small_addresses =
+		(0..10).map(|_| node_b.onchain_payment().new_address().unwrap()).collect();
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		small_addresses,
+		Amount::from_sat(small_sat),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	// Node A funds the channel, so node B's outputs stay untouched for the splice-in.
+	open_channel(&node_a, &node_b, 500_000, false, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	let user_channel_id_b = expect_channel_ready_event!(node_b, node_a.node_id());
+
+	let anchor_reserve_sat = 25_000;
+	let balances = node_b.list_balances();
+	assert_eq!(balances.total_anchor_channels_reserve_sats, anchor_reserve_sat);
+	assert_eq!(balances.total_onchain_balance_sats, main_sat + 10 * small_sat);
+
+	// Counting the small outputs, the splice would leave the reserve: about 988,000 sats taken,
+	// fee included, of 1,005,000 beyond it. Without them, only 975,000 are beyond it.
+	let splice_amount_sat = main_sat - anchor_reserve_sat;
+	let fee_rate = FeeRate::from_sat_per_vb(50).unwrap();
+	assert_eq!(
+		Err(NodeError::InsufficientFunds),
+		node_b.splice_in(
+			&user_channel_id_b,
+			node_a.node_id(),
+			splice_amount_sat,
+			Some(fee_rate.into())
+		)
+	);
+	assert_eq!(node_b.list_balances().total_onchain_balance_sats, main_sat + 10 * small_sat);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn splice_in_spend_stays_within_its_bound() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = TestChainSource::Esplora(&electrsd);

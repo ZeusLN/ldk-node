@@ -1211,7 +1211,8 @@ impl Node {
 
 	/// Checks that a splice-in of `splice_amount_sats` at `funding_feerate_per_kw`, spending the
 	/// `input_count` inputs coin selection picked, worth `inputs_sats`, leaves the anchor reserve
-	/// of our confirmed funds, the only ones a splice spends. Fails with
+	/// of our confirmed funds, the only ones a splice spends. Outputs that cost more to spend than
+	/// they hold at that feerate don't count toward it, as for channel opens. Fails with
 	/// [`Error::InsufficientFunds`] otherwise.
 	///
 	/// The fee for our contribution is paid from the same on-chain funds as the amount, and coin
@@ -1238,8 +1239,11 @@ impl Node {
 		);
 		let cur_anchor_reserve_sats =
 			total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
-		let available_funds_sats =
-			self.wallet.get_confirmed_amount_sats().saturating_sub(cur_anchor_reserve_sats);
+		let fee_rate = bitcoin::FeeRate::from_sat_per_kwu(u64::from(funding_feerate_per_kw));
+		let available_funds_sats = self
+			.wallet
+			.get_economical_confirmed_amount_sats(fee_rate)
+			.saturating_sub(cur_anchor_reserve_sats);
 		if required_funds_sats > available_funds_sats {
 			log_error!(
 				self.logger,
