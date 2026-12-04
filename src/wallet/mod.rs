@@ -50,6 +50,7 @@ use persist::KVStoreWalletPersister;
 use crate::config::Config;
 use crate::fee_estimator::{
 	ConfirmationTarget, FeeEstimator, OnchainFeeEstimator, P2WPKH_INPUT_WEIGHT,
+	P2WPKH_OUTPUT_WEIGHT,
 };
 use crate::logger::{log_debug, log_error, log_info, log_trace, LdkLogger, Logger};
 use crate::payment::store::ConfirmationStatus;
@@ -533,6 +534,10 @@ impl Wallet {
 		// Each attempt lowers the amount by what the previous one lacked. As the fee barely
 		// changes with it, the second attempt fits unless change appears or disappears.
 		const MAX_ATTEMPTS: usize = 4;
+		// What a change output costs at `fee_rate`, and the least it must hold to be created.
+		let change_output_fee_sats =
+			fee_rate.fee_wu(Weight::from_wu(P2WPKH_OUTPUT_WEIGHT)).map_or(u64::MAX, |f| f.to_sat());
+		let change_dust_limit_sats = dry_run_change_script().minimal_non_dust().to_sat();
 		for _ in 0..MAX_ATTEMPTS {
 			if amount_sats < DUST_LIMIT_SATS {
 				match amount {
@@ -601,7 +606,24 @@ impl Wallet {
 				);
 				return Err(Error::InsufficientFunds);
 			}
-			amount_sats = amount_sats.saturating_sub(wallet_spend_sats - available_sats);
+			// Without change, what's left over after the amount and fee went to the fee, so lowering
+			// the amount by the shortfall alone would leave it there and take the same again. Lower
+			// it far enough for change to appear: the shortfall, the change output's fee and its
+			// dust limit. The funding transaction then returns the rest as change.
+			let shortfall_sats = wallet_spend_sats - available_sats;
+			let has_change = psbt
+				.unsigned_tx
+				.output
+				.iter()
+				.any(|output| output.script_pubkey == dry_run_change_script());
+			let step_sats = if has_change {
+				shortfall_sats
+			} else {
+				shortfall_sats
+					.saturating_add(change_output_fee_sats)
+					.saturating_add(change_dust_limit_sats)
+			};
+			amount_sats = amount_sats.saturating_sub(step_sats);
 		}
 
 		log_error!(
@@ -639,7 +661,7 @@ impl Wallet {
 			},
 		}
 		if dry_run {
-			tx_builder.drain_to(ScriptBuf::new_p2wpkh(&WPubkeyHash::all_zeros()));
+			tx_builder.drain_to(dry_run_change_script());
 		}
 
 		tx_builder.finish().map_err(|err| {
@@ -1528,6 +1550,12 @@ fn funding_excluded_outpoints(
 		}
 	}
 	(excluded_outpoints, uneconomical_spendable_sats)
+}
+
+/// The script a dry-run funding transaction sends its change to: a dummy P2WPKH script of the
+/// size of our change scripts, so building it doesn't reveal and mark used a change address.
+fn dry_run_change_script() -> ScriptBuf {
+	ScriptBuf::new_p2wpkh(&WPubkeyHash::all_zeros())
 }
 
 /// Drops the pending fundings whose inputs our wallet no longer holds unspent: their funding

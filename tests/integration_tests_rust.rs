@@ -448,6 +448,72 @@ async fn open_channel_fund_max_from_utxos_too_small_for_the_reserve() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn open_channel_fund_max_from_utxos_leaves_change_for_the_reserve() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::Esplora(&electrsd);
+	let (node_a, node_b) = setup_two_nodes(&chain_source, false, true, false);
+
+	// Node A's other output is 50 sats short of the 25,000 sat reserve of a new anchor channel, so
+	// funding with all of the given output must leave those 50 sats as change. They're too little
+	// for a change output of their own, which only appears once the amount drops further.
+	let given_sat = 1_000_000;
+	let other_sat = 24_950;
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![node_a.onchain_payment().new_address().unwrap()],
+		Amount::from_sat(given_sat),
+	)
+	.await;
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![node_a.onchain_payment().new_address().unwrap()],
+		Amount::from_sat(other_sat),
+	)
+	.await;
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![node_b.onchain_payment().new_address().unwrap()],
+		Amount::from_sat(1_000_000),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	let utxo = node_a
+		.onchain_payment()
+		.list_utxos()
+		.unwrap()
+		.into_iter()
+		.find(|utxo| utxo.value_sats == given_sat)
+		.unwrap();
+	let outpoint = OutPoint { txid: Txid::from_str(&utxo.txid).unwrap(), vout: utxo.vout };
+
+	let address_b = node_b.listening_addresses().unwrap().first().unwrap().clone();
+	node_a
+		.open_channel_fund_max(node_b.node_id(), address_b, None, None, Some(vec![outpoint]))
+		.unwrap();
+	let funding_txo = expect_channel_pending_event!(node_a, node_b.node_id());
+	expect_channel_pending_event!(node_b, node_a.node_id());
+	wait_for_tx(&electrsd.client, funding_txo.txid).await;
+
+	let channel = node_a.list_channels().into_iter().next().unwrap();
+	assert!(channel.channel_value_sats > given_sat - 2_000);
+	node_a.sync_wallets().unwrap();
+	let balances = node_a.list_balances();
+	assert!(
+		balances.total_onchain_balance_sats >= 25_000,
+		"funding with all of the given output left {}sats on-chain, less than the 25000sats anchor reserve",
+		balances.total_onchain_balance_sats,
+	);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn open_channel_with_utxos_fee_must_fit_the_utxos() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = TestChainSource::Esplora(&electrsd);
