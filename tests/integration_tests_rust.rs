@@ -2503,7 +2503,20 @@ fn start_without_reachable_chain_source() {
 	let peer_id = node.node_id();
 	let peer_address = node.listening_addresses().unwrap().first().unwrap().clone();
 	assert_eq!(
-		node.open_channel(peer_id, peer_address, 100_000, None, None),
+		node.open_channel(peer_id, peer_address.clone(), 100_000, None, None),
+		Err(NodeError::FeerateEstimationUpdateFailed)
+	);
+	assert_eq!(
+		node.open_channel_fund_max(peer_id, peer_address, None, None, None),
+		Err(NodeError::FeerateEstimationUpdateFailed)
+	);
+	let dummy_channel_id = ldk_node::UserChannelId(0);
+	assert_eq!(
+		node.splice_in(&dummy_channel_id, peer_id, 100_000),
+		Err(NodeError::FeerateEstimationUpdateFailed)
+	);
+	assert_eq!(
+		node.splice_out(&dummy_channel_id, peer_id, &address, 100_000),
 		Err(NodeError::FeerateEstimationUpdateFailed)
 	);
 	// An explicit fee rate doesn't need the estimate, so this gets past the gate and fails on

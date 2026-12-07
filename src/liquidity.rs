@@ -791,6 +791,16 @@ where
 					return;
 				};
 
+				if let Err(e) = self.wallet.ensure_fee_estimates_available() {
+					log_error!(
+						self.logger,
+						"Failed to open LSPS2 channel to {} as fee rate estimates are not yet available: {}",
+						their_network_key,
+						e
+					);
+					return;
+				}
+
 				// Fail if we have insufficient onchain funds available.
 				let over_provisioning_msat = (amt_to_forward_msat
 					* service_config.channel_over_provisioning_ppm as u64)

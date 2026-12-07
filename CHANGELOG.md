@@ -1,3 +1,13 @@
+# Pending
+
+## Bug Fixes and Improvements
+- `Node::start()` now logs and succeeds on fallback fee rates when the initial fee rate estimate
+  update fails or times out (Esplora and `bitcoind` backends), retrying in the background with
+  exponential backoff until an update succeeds. Until that first update succeeds, estimate-based
+  on-chain sends (without an explicit `fee_rate`), channel opens, and splices return
+  `NodeError::FeerateEstimationUpdateFailed`, and LSPS2 service JIT channel opens are skipped.
+  (#13)
+
 # 0.7.1 - Oct. 12, 2026
 This patch release backports a number of bug fixes and security-relevant hardening.
 
