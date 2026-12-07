@@ -127,6 +127,7 @@ pub use closed_channel::ClosedChannelDetails;
 use config::{
 	default_user_config, may_announce_channel, AsyncPaymentsRole, ChannelConfig, Config,
 	NODE_ANN_BCAST_INTERVAL, PEER_RECONNECTION_INTERVAL, RGS_SYNC_INTERVAL,
+	STARTUP_FEE_RATE_RETRY_INITIAL_DELAY_SECS, STARTUP_FEE_RATE_RETRY_MAX_DELAY_SECS,
 };
 use connection::ConnectionManager;
 pub use error::Error as NodeError;
@@ -226,6 +227,11 @@ impl Node {
 	///
 	/// After this returns, the [`Node`] instance can be controlled via the provided API methods in
 	/// a thread-safe manner.
+	///
+	/// With the Esplora and `bitcoind` chain sources, a failed or timed-out initial fee rate update
+	/// doesn't fail the start. The node starts on fallback fee rates and retries the update in the
+	/// background. Until an update succeeds, channel opens, splices, and on-chain sends without an
+	/// explicit fee rate return [`Error::FeerateEstimationUpdateFailed`].
 	pub fn start(&self) -> Result<(), Error> {
 		// Acquire a run lock and hold it until we're setup.
 		let mut is_running_lock = self.is_running.write().unwrap();
@@ -246,9 +252,59 @@ impl Node {
 			e
 		})?;
 
-		// Block to ensure we update our fee rate cache once on startup
+		// Block to ensure we update our fee rate cache once on startup. Upstream fails the start
+		// when this update fails, so a node without network access (e.g. a phone with no signal)
+		// can't start at all. Instead we start on the fallback rates from `fee_estimator` and retry
+		// in the background until the first update succeeds; the sync loop takes over from there.
 		let chain_source = Arc::clone(&self.chain_source);
-		self.runtime.block_on(async move { chain_source.update_fee_rate_estimates().await })?;
+		match self.runtime.block_on(async move { chain_source.update_fee_rate_estimates().await }) {
+			Ok(()) => self.fee_estimator.set_awaiting_first_update(false),
+			Err(e @ Error::FeerateEstimationUpdateFailed)
+			| Err(e @ Error::FeerateEstimationUpdateTimeout) => {
+				log_error!(
+					self.logger,
+					"Failed to update fee rate estimates on startup, continuing with fallback rates: {}",
+					e
+				);
+				// Until an update succeeds, sends, channel opens and splices that rely on our
+				// estimate fail instead of using a fallback rate.
+				self.fee_estimator.set_awaiting_first_update(true);
+				let chain_source = Arc::clone(&self.chain_source);
+				let retry_fee_estimator = Arc::clone(&self.fee_estimator);
+				let retry_logger = Arc::clone(&self.logger);
+				let mut stop_retry = self.stop_sender.subscribe();
+				self.runtime.spawn_cancellable_background_task(async move {
+					let mut delay = Duration::from_secs(STARTUP_FEE_RATE_RETRY_INITIAL_DELAY_SECS);
+					loop {
+						tokio::select! {
+							_ = stop_retry.changed() => return,
+							_ = tokio::time::sleep(delay) => {},
+						}
+						match chain_source.update_fee_rate_estimates().await {
+							Ok(()) => {
+								retry_fee_estimator.set_awaiting_first_update(false);
+								log_info!(
+									retry_logger,
+									"Updated fee rate estimates after the failed startup update."
+								);
+								return;
+							},
+							Err(e) => {
+								log_debug!(
+									retry_logger,
+									"Retrying fee rate estimate update: {}",
+									e
+								);
+								delay = (delay * 2).min(Duration::from_secs(
+									STARTUP_FEE_RATE_RETRY_MAX_DELAY_SECS,
+								));
+							},
+						}
+					}
+				});
+			},
+			Err(e) => return Err(e),
+		}
 
 		// Spawn background task continuously syncing onchain, lightning, and fee rate cache.
 		let stop_sync_receiver = self.stop_sender.subscribe();
@@ -1115,6 +1171,7 @@ impl Node {
 		if !*self.is_running.read().unwrap() {
 			return Err(Error::NotRunning);
 		}
+		self.fee_estimator.ensure_estimates_available()?;
 
 		let peer_info = PeerInfo { node_id, address };
 
@@ -1235,6 +1292,9 @@ impl Node {
 	/// [`AnchorChannelsConfig::per_channel_reserve_sats`] is available and will be retained before
 	/// opening the channel.
 	///
+	/// Returns [`Error::FeerateEstimationUpdateFailed`] if the node started without fee rate
+	/// estimates and no fee rate update has succeeded since.
+	///
 	/// Returns a [`UserChannelId`] allowing to locally keep track of the channel.
 	///
 	/// [`AnchorChannelsConfig::per_channel_reserve_sats`]: crate::config::AnchorChannelsConfig::per_channel_reserve_sats
@@ -1270,6 +1330,9 @@ impl Node {
 	/// [`AnchorChannelsConfig::per_channel_reserve_sats`] is available and will be retained before
 	/// opening the channel.
 	///
+	/// Returns [`Error::FeerateEstimationUpdateFailed`] if the node started without fee rate
+	/// estimates and no fee rate update has succeeded since.
+	///
 	/// Returns a [`UserChannelId`] allowing to locally keep track of the channel.
 	///
 	/// [`AnchorChannelsConfig::per_channel_reserve_sats`]: crate::config::AnchorChannelsConfig::per_channel_reserve_sats
@@ -1296,6 +1359,9 @@ impl Node {
 
 	/// Connect to a node and open a new unannounced channel using only the specified UTXOs
 	/// for the funding transaction.
+	///
+	/// Returns [`Error::FeerateEstimationUpdateFailed`] if the node started without fee rate
+	/// estimates and no fee rate update has succeeded since.
 	pub fn open_channel_with_utxos(
 		&self, node_id: PublicKey, address: SocketAddress, channel_amount_sats: u64,
 		push_to_counterparty_msat: Option<u64>, channel_config: Option<ChannelConfig>,
@@ -1315,6 +1381,9 @@ impl Node {
 
 	/// Connect to a node and open a new announced channel using only the specified UTXOs
 	/// for the funding transaction.
+	///
+	/// Returns [`Error::FeerateEstimationUpdateFailed`] if the node started without fee rate
+	/// estimates and no fee rate update has succeeded since.
 	pub fn open_announced_channel_with_utxos(
 		&self, node_id: PublicKey, address: SocketAddress, channel_amount_sats: u64,
 		push_to_counterparty_msat: Option<u64>, channel_config: Option<ChannelConfig>,
@@ -1341,6 +1410,9 @@ impl Node {
 
 	/// Connect to a node and open a new unannounced channel, funding it with the maximum
 	/// possible amount from the on-chain wallet.
+	///
+	/// Returns [`Error::FeerateEstimationUpdateFailed`] if the node started without fee rate
+	/// estimates and no fee rate update has succeeded since.
 	pub fn open_channel_fund_max(
 		&self, node_id: PublicKey, address: SocketAddress, push_to_counterparty_msat: Option<u64>,
 		channel_config: Option<ChannelConfig>, utxos: Option<Vec<OutPoint>>,
@@ -1373,6 +1445,9 @@ impl Node {
 
 	/// Connect to a node and open a new announced channel, funding it with the maximum
 	/// possible amount from the on-chain wallet.
+	///
+	/// Returns [`Error::FeerateEstimationUpdateFailed`] if the node started without fee rate
+	/// estimates and no fee rate update has succeeded since.
 	pub fn open_announced_channel_fund_max(
 		&self, node_id: PublicKey, address: SocketAddress, push_to_counterparty_msat: Option<u64>,
 		channel_config: Option<ChannelConfig>, utxos: Option<Vec<OutPoint>>,
@@ -1416,6 +1491,7 @@ impl Node {
 		if !*self.is_running.read().unwrap() {
 			return Err(Error::NotRunning);
 		}
+		self.fee_estimator.ensure_estimates_available()?;
 
 		// For fund_max, don't subtract any anchor reserve — the user wants
 		// maximum channel capacity. Existing wallet UTXOs or future deposits
@@ -1451,6 +1527,9 @@ impl Node {
 	/// it. Once negotiation with the counterparty is complete, the channel remains operational
 	/// while waiting for a new funding transaction to confirm.
 	///
+	/// Returns [`Error::FeerateEstimationUpdateFailed`] if the node started without fee rate
+	/// estimates and no fee rate update has succeeded since.
+	///
 	/// # Experimental API
 	///
 	/// This API is experimental. Currently, a splice-in will be marked as an outbound payment, but
@@ -1459,6 +1538,8 @@ impl Node {
 		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey,
 		splice_amount_sats: u64,
 	) -> Result<(), Error> {
+		self.fee_estimator.ensure_estimates_available()?;
+
 		let open_channels =
 			self.channel_manager.list_channels_with_counterparty(&counterparty_node_id);
 		if let Some(channel_details) =
@@ -1567,6 +1648,9 @@ impl Node {
 	/// it. Once negotiation with the counterparty is complete, the channel remains operational
 	/// while waiting for a new funding transaction to confirm.
 	///
+	/// Returns [`Error::FeerateEstimationUpdateFailed`] if the node started without fee rate
+	/// estimates and no fee rate update has succeeded since.
+	///
 	/// # Experimental API
 	///
 	/// This API is experimental. Currently, a splice-out will be marked as an inbound payment if
@@ -1576,6 +1660,8 @@ impl Node {
 		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey, address: &Address,
 		splice_amount_sats: u64,
 	) -> Result<(), Error> {
+		self.fee_estimator.ensure_estimates_available()?;
+
 		let open_channels =
 			self.channel_manager.list_channels_with_counterparty(&counterparty_node_id);
 		if let Some(channel_details) =
