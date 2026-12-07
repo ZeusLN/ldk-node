@@ -227,6 +227,11 @@ impl Node {
 	///
 	/// After this returns, the [`Node`] instance can be controlled via the provided API methods in
 	/// a thread-safe manner.
+	///
+	/// With the Esplora and `bitcoind` chain sources, a failed or timed-out initial fee rate update
+	/// doesn't fail the start. The node starts on fallback fee rates and retries the update in the
+	/// background. Until an update succeeds, channel opens, splices, and on-chain sends without an
+	/// explicit fee rate return [`Error::FeerateEstimationUpdateFailed`].
 	pub fn start(&self) -> Result<(), Error> {
 		// Acquire a run lock and hold it until we're setup.
 		let mut is_running_lock = self.is_running.write().unwrap();
@@ -1287,6 +1292,9 @@ impl Node {
 	/// [`AnchorChannelsConfig::per_channel_reserve_sats`] is available and will be retained before
 	/// opening the channel.
 	///
+	/// Returns [`Error::FeerateEstimationUpdateFailed`] if the node started without fee rate
+	/// estimates and no fee rate update has succeeded since.
+	///
 	/// Returns a [`UserChannelId`] allowing to locally keep track of the channel.
 	///
 	/// [`AnchorChannelsConfig::per_channel_reserve_sats`]: crate::config::AnchorChannelsConfig::per_channel_reserve_sats
@@ -1322,6 +1330,9 @@ impl Node {
 	/// [`AnchorChannelsConfig::per_channel_reserve_sats`] is available and will be retained before
 	/// opening the channel.
 	///
+	/// Returns [`Error::FeerateEstimationUpdateFailed`] if the node started without fee rate
+	/// estimates and no fee rate update has succeeded since.
+	///
 	/// Returns a [`UserChannelId`] allowing to locally keep track of the channel.
 	///
 	/// [`AnchorChannelsConfig::per_channel_reserve_sats`]: crate::config::AnchorChannelsConfig::per_channel_reserve_sats
@@ -1348,6 +1359,9 @@ impl Node {
 
 	/// Connect to a node and open a new unannounced channel using only the specified UTXOs
 	/// for the funding transaction.
+	///
+	/// Returns [`Error::FeerateEstimationUpdateFailed`] if the node started without fee rate
+	/// estimates and no fee rate update has succeeded since.
 	pub fn open_channel_with_utxos(
 		&self, node_id: PublicKey, address: SocketAddress, channel_amount_sats: u64,
 		push_to_counterparty_msat: Option<u64>, channel_config: Option<ChannelConfig>,
@@ -1367,6 +1381,9 @@ impl Node {
 
 	/// Connect to a node and open a new announced channel using only the specified UTXOs
 	/// for the funding transaction.
+	///
+	/// Returns [`Error::FeerateEstimationUpdateFailed`] if the node started without fee rate
+	/// estimates and no fee rate update has succeeded since.
 	pub fn open_announced_channel_with_utxos(
 		&self, node_id: PublicKey, address: SocketAddress, channel_amount_sats: u64,
 		push_to_counterparty_msat: Option<u64>, channel_config: Option<ChannelConfig>,
@@ -1393,6 +1410,9 @@ impl Node {
 
 	/// Connect to a node and open a new unannounced channel, funding it with the maximum
 	/// possible amount from the on-chain wallet.
+	///
+	/// Returns [`Error::FeerateEstimationUpdateFailed`] if the node started without fee rate
+	/// estimates and no fee rate update has succeeded since.
 	pub fn open_channel_fund_max(
 		&self, node_id: PublicKey, address: SocketAddress, push_to_counterparty_msat: Option<u64>,
 		channel_config: Option<ChannelConfig>, utxos: Option<Vec<OutPoint>>,
@@ -1425,6 +1445,9 @@ impl Node {
 
 	/// Connect to a node and open a new announced channel, funding it with the maximum
 	/// possible amount from the on-chain wallet.
+	///
+	/// Returns [`Error::FeerateEstimationUpdateFailed`] if the node started without fee rate
+	/// estimates and no fee rate update has succeeded since.
 	pub fn open_announced_channel_fund_max(
 		&self, node_id: PublicKey, address: SocketAddress, push_to_counterparty_msat: Option<u64>,
 		channel_config: Option<ChannelConfig>, utxos: Option<Vec<OutPoint>>,
@@ -1503,6 +1526,9 @@ impl Node {
 	/// This provides for increasing a channel's outbound liquidity without re-balancing or closing
 	/// it. Once negotiation with the counterparty is complete, the channel remains operational
 	/// while waiting for a new funding transaction to confirm.
+	///
+	/// Returns [`Error::FeerateEstimationUpdateFailed`] if the node started without fee rate
+	/// estimates and no fee rate update has succeeded since.
 	///
 	/// # Experimental API
 	///
@@ -1621,6 +1647,9 @@ impl Node {
 	/// This provides for decreasing a channel's outbound liquidity without re-balancing or closing
 	/// it. Once negotiation with the counterparty is complete, the channel remains operational
 	/// while waiting for a new funding transaction to confirm.
+	///
+	/// Returns [`Error::FeerateEstimationUpdateFailed`] if the node started without fee rate
+	/// estimates and no fee rate update has succeeded since.
 	///
 	/// # Experimental API
 	///

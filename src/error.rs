@@ -53,6 +53,9 @@ pub enum Error {
 	/// Persistence failed.
 	PersistenceFailed,
 	/// A fee rate estimation update failed.
+	///
+	/// Also returned by channel opens, splices, and on-chain sends without an explicit fee rate
+	/// after the node started without fee rate estimates, until a fee rate update succeeds.
 	FeerateEstimationUpdateFailed,
 	/// A fee rate estimation update timed out.
 	FeerateEstimationUpdateTimeout,

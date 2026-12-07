@@ -85,6 +85,8 @@ impl OnchainPayment {
 	///
 	/// If `fee_rate` is set it will be used on the resulting transaction. Otherwise we'll retrieve
 	/// a reasonable estimate from the configured chain source.
+	/// If `fee_rate` is not set and the node started without fee rate estimates, this returns
+	/// [`Error::FeerateEstimationUpdateFailed`] until a fee rate update succeeds.
 	///
 	/// [`BalanceDetails::total_anchor_channels_reserve_sats`]: crate::BalanceDetails::total_anchor_channels_reserve_sats
 	pub fn send_to_address(
@@ -115,6 +117,8 @@ impl OnchainPayment {
 	///
 	/// If `fee_rate` is set it will be used on the resulting transaction. Otherwise a reasonable
 	/// we'll retrieve an estimate from the configured chain source.
+	/// If `fee_rate` is not set and the node started without fee rate estimates, this returns
+	/// [`Error::FeerateEstimationUpdateFailed`] until a fee rate update succeeds.
 	///
 	/// [`BalanceDetails::spendable_onchain_balance_sats`]: crate::balance::BalanceDetails::spendable_onchain_balance_sats
 	pub fn send_all_to_address(
@@ -146,6 +150,9 @@ impl OnchainPayment {
 	/// This will respect any on-chain reserve we need to keep, i.e., won't allow to cut into
 	/// [`BalanceDetails::total_anchor_channels_reserve_sats`].
 	///
+	/// If `fee_rate` is not set and the node started without fee rate estimates, this returns
+	/// [`Error::FeerateEstimationUpdateFailed`] until a fee rate update succeeds.
+	///
 	/// [`BalanceDetails::total_anchor_channels_reserve_sats`]: crate::BalanceDetails::total_anchor_channels_reserve_sats
 	pub fn send_to_address_with_utxos(
 		&self, address: &bitcoin::Address, amount_sats: u64, utxos: Vec<OutPoint>,
@@ -164,6 +171,9 @@ impl OnchainPayment {
 	}
 
 	/// Send all funds from the specified UTXOs to the given address.
+	///
+	/// If `fee_rate` is not set and the node started without fee rate estimates, this returns
+	/// [`Error::FeerateEstimationUpdateFailed`] until a fee rate update succeeds.
 	pub fn send_all_to_address_with_utxos(
 		&self, address: &bitcoin::Address, retain_reserves: bool, utxos: Vec<OutPoint>,
 		fee_rate: Option<FeeRate>,
