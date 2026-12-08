@@ -1216,6 +1216,9 @@ fn build_with_store_internal(
 	};
 	let tx_broadcaster = Arc::new(TransactionBroadcaster::new(Arc::clone(&logger)));
 	let fee_estimator = Arc::new(OnchainFeeEstimator::new());
+	// Start from the commitment fee rates of the previous run, so that a node starting without a
+	// reachable chain source doesn't have LDK send `update_fee` with the hardcoded fallback rates.
+	fee_estimator.seed_fee_rate_cache(&node_metrics.read().unwrap().latest_fee_rate_cache);
 
 	let payment_store = match io::utils::read_payments(Arc::clone(&kv_store), Arc::clone(&logger)) {
 		Ok(payments) => Arc::new(PaymentStore::new(

@@ -14,6 +14,7 @@ use lightning::chain::chaininterface::{
 	ConfirmationTarget as LdkConfirmationTarget, FeeEstimator as LdkFeeEstimator,
 	FEERATE_FLOOR_SATS_PER_KW,
 };
+use lightning::impl_writeable_tlv_based;
 
 use crate::Error;
 
@@ -26,6 +27,60 @@ pub(crate) enum ConfirmationTarget {
 	/// Targets used by LDK.
 	Lightning(LdkConfirmationTarget),
 }
+
+impl ConfirmationTarget {
+	// The identifier under which we persist a target's fee rate. These are stored, so an
+	// identifier must never be reused for a different target.
+	fn persistence_id(&self) -> u8 {
+		match self {
+			Self::OnchainPayment => 0,
+			Self::ChannelFunding => 1,
+			Self::Lightning(ldk_target) => match ldk_target {
+				LdkConfirmationTarget::MaximumFeeEstimate => 2,
+				LdkConfirmationTarget::UrgentOnChainSweep => 3,
+				LdkConfirmationTarget::MinAllowedAnchorChannelRemoteFee => 4,
+				LdkConfirmationTarget::MinAllowedNonAnchorChannelRemoteFee => 5,
+				LdkConfirmationTarget::AnchorChannelFee => 6,
+				LdkConfirmationTarget::NonAnchorChannelFee => 7,
+				LdkConfirmationTarget::ChannelCloseMinimum => 8,
+				LdkConfirmationTarget::OutputSpendingFee => 9,
+			},
+		}
+	}
+
+	fn from_persistence_id(id: u8) -> Option<Self> {
+		get_all_conf_targets().into_iter().find(|target| target.persistence_id() == id)
+	}
+
+	// Whether we seed this target with the estimate of a previous run. We only seed the
+	// commitment fee rates LDK picks for its own `update_fee`, as their fallback rates would
+	// have LDK move the channels we funded to them. All other targets keep their fallback rate
+	// until the first update of this run. For `MinAllowed*ChannelRemoteFee` and
+	// `MaximumFeeEstimate`, the fallback is the most permissive rate toward the peer, while a
+	// stale estimate could make LDK force-close a channel over the peer's `update_fee`.
+	fn seeded_on_startup(&self) -> bool {
+		matches!(
+			self,
+			Self::Lightning(
+				LdkConfirmationTarget::AnchorChannelFee
+					| LdkConfirmationTarget::NonAnchorChannelFee
+			)
+		)
+	}
+}
+
+/// A fee rate estimate as we persist it, so that a node starting without a reachable chain source
+/// can use the estimates of its previous run rather than the hardcoded fallback rates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PersistedFeeRate {
+	target_id: u8,
+	sat_per_kwu: u64,
+}
+
+impl_writeable_tlv_based!(PersistedFeeRate, {
+	(0, target_id, required),
+	(2, sat_per_kwu, required),
+});
 
 pub(crate) trait FeeEstimator {
 	fn estimate_fee_rate(&self, confirmation_target: ConfirmationTarget) -> FeeRate;
@@ -50,6 +105,41 @@ impl OnchainFeeEstimator {
 		let fee_rate_cache = RwLock::new(HashMap::new());
 		let awaiting_first_update = AtomicBool::new(false);
 		Self { fee_rate_cache, awaiting_first_update }
+	}
+
+	// Returns the current cache for persistence. Empty if we never retrieved any estimates.
+	pub(crate) fn fee_rate_cache_snapshot(&self) -> Vec<PersistedFeeRate> {
+		let locked_fee_rate_cache = self.fee_rate_cache.read().unwrap();
+		let mut snapshot = locked_fee_rate_cache
+			.iter()
+			.map(|(target, fee_rate)| PersistedFeeRate {
+				target_id: target.persistence_id(),
+				sat_per_kwu: fee_rate.to_sat_per_kwu(),
+			})
+			.collect::<Vec<_>>();
+		snapshot.sort_by_key(|entry| entry.target_id);
+		snapshot
+	}
+
+	// Fills the cache with the estimates persisted by a previous run, for the targets that
+	// `ConfirmationTarget::seeded_on_startup` allows. They only serve until the first update of
+	// this run, and don't count as one: `ensure_estimates_available` keeps failing after a failed
+	// startup update, as these rates may be arbitrarily old.
+	pub(crate) fn seed_fee_rate_cache(&self, persisted: &[PersistedFeeRate]) {
+		let mut locked_fee_rate_cache = self.fee_rate_cache.write().unwrap();
+		if !locked_fee_rate_cache.is_empty() {
+			return;
+		}
+		for entry in persisted {
+			// Skip targets we don't seed, and ones we don't know, e.g., written by a newer version.
+			match ConfirmationTarget::from_persistence_id(entry.target_id) {
+				Some(target) if target.seeded_on_startup() => {
+					locked_fee_rate_cache
+						.insert(target, FeeRate::from_sat_per_kwu(entry.sat_per_kwu));
+				},
+				_ => {},
+			}
+		}
 	}
 
 	pub(crate) fn set_awaiting_first_update(&self, awaiting: bool) {
@@ -243,6 +333,122 @@ mod tests {
 		assert_eq!(
 			estimator.estimate_fee_rate(ConfirmationTarget::OnchainPayment),
 			FeeRate::from_sat_per_kwu(750)
+		);
+	}
+
+	#[test]
+	fn persistence_ids_are_unique_and_round_trip() {
+		let targets = get_all_conf_targets();
+		let mut ids = targets.iter().map(|t| t.persistence_id()).collect::<Vec<_>>();
+		ids.sort();
+		ids.dedup();
+		assert_eq!(ids.len(), targets.len());
+		for target in targets {
+			assert_eq!(
+				ConfirmationTarget::from_persistence_id(target.persistence_id()),
+				Some(target)
+			);
+		}
+		assert_eq!(ConfirmationTarget::from_persistence_id(200), None);
+	}
+
+	#[test]
+	fn snapshot_seeds_a_new_estimator() {
+		let estimator = OnchainFeeEstimator::new();
+		assert!(estimator.fee_rate_cache_snapshot().is_empty());
+
+		let mut update = HashMap::new();
+		for (i, target) in get_all_conf_targets().into_iter().enumerate() {
+			update.insert(target, FeeRate::from_sat_per_kwu(1000 + i as u64));
+		}
+		estimator.set_fee_rate_cache(update);
+		let snapshot = estimator.fee_rate_cache_snapshot();
+		assert_eq!(snapshot.len(), 10);
+
+		// Only the commitment fee rates are seeded, all other targets keep their fallback.
+		let restarted = OnchainFeeEstimator::new();
+		restarted.seed_fee_rate_cache(&snapshot);
+		let fallback = OnchainFeeEstimator::new();
+		for target in get_all_conf_targets() {
+			let expected = if target.seeded_on_startup() {
+				estimator.estimate_fee_rate(target)
+			} else {
+				fallback.estimate_fee_rate(target)
+			};
+			assert_eq!(restarted.estimate_fee_rate(target), expected);
+		}
+		let seeded_ids = restarted
+			.fee_rate_cache_snapshot()
+			.into_iter()
+			.map(|entry| entry.target_id)
+			.collect::<Vec<_>>();
+		assert_eq!(seeded_ids, vec![6, 7]);
+	}
+
+	#[test]
+	fn stale_estimates_do_not_tighten_checks_on_the_peer() {
+		// Estimates persisted during a fee spike. Seeding the remote fee minimums would have LDK
+		// force-close a channel when the peer lowers its fee after fees dropped.
+		let persisted = get_all_conf_targets()
+			.into_iter()
+			.map(|target| PersistedFeeRate {
+				target_id: target.persistence_id(),
+				sat_per_kwu: 20_000,
+			})
+			.collect::<Vec<_>>();
+		let estimator = OnchainFeeEstimator::new();
+		estimator.seed_fee_rate_cache(&persisted);
+
+		let ldk_estimate =
+			|target| LdkFeeEstimator::get_est_sat_per_1000_weight(&estimator, target);
+		assert_eq!(
+			ldk_estimate(LdkConfirmationTarget::MinAllowedAnchorChannelRemoteFee),
+			FEERATE_FLOOR_SATS_PER_KW
+		);
+		assert_eq!(
+			ldk_estimate(LdkConfirmationTarget::MinAllowedNonAnchorChannelRemoteFee),
+			FEERATE_FLOOR_SATS_PER_KW
+		);
+		assert_eq!(ldk_estimate(LdkConfirmationTarget::MaximumFeeEstimate), 8000);
+		assert_eq!(ldk_estimate(LdkConfirmationTarget::AnchorChannelFee), 20_000);
+		assert_eq!(ldk_estimate(LdkConfirmationTarget::NonAnchorChannelFee), 20_000);
+	}
+
+	#[test]
+	fn seeding_skips_unknown_targets_and_keeps_fresh_estimates() {
+		let estimator = OnchainFeeEstimator::new();
+		let persisted = vec![
+			PersistedFeeRate { target_id: 6, sat_per_kwu: 2000 },
+			PersistedFeeRate { target_id: 200, sat_per_kwu: 9000 },
+		];
+		estimator.seed_fee_rate_cache(&persisted);
+		assert_eq!(
+			estimator.estimate_fee_rate(LdkConfirmationTarget::AnchorChannelFee.into()),
+			FeeRate::from_sat_per_kwu(2000)
+		);
+		// A target missing from the persisted set still uses its fallback.
+		assert_eq!(
+			estimator.estimate_fee_rate(LdkConfirmationTarget::NonAnchorChannelFee.into()),
+			FeeRate::from_sat_per_kwu(1000)
+		);
+
+		// Seeding never replaces estimates we already hold.
+		let newer = vec![PersistedFeeRate { target_id: 6, sat_per_kwu: 4000 }];
+		estimator.seed_fee_rate_cache(&newer);
+		assert_eq!(
+			estimator.estimate_fee_rate(LdkConfirmationTarget::AnchorChannelFee.into()),
+			FeeRate::from_sat_per_kwu(2000)
+		);
+	}
+
+	#[test]
+	fn seeded_estimates_do_not_open_the_spend_gate() {
+		let estimator = OnchainFeeEstimator::new();
+		estimator.seed_fee_rate_cache(&[PersistedFeeRate { target_id: 6, sat_per_kwu: 2000 }]);
+		estimator.set_awaiting_first_update(true);
+		assert_eq!(
+			estimator.ensure_estimates_available(),
+			Err(Error::FeerateEstimationUpdateFailed)
 		);
 	}
 
