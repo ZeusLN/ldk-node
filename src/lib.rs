@@ -2419,6 +2419,7 @@ mod tests {
 	use std::collections::HashMap;
 
 	use bitcoin::FeeRate;
+	use lightning::chain::chaininterface::ConfirmationTarget as LdkConfirmationTarget;
 	use lightning::util::ser::{Readable, Writeable};
 
 	use super::*;
@@ -2427,7 +2428,10 @@ mod tests {
 	fn node_metrics_persist_the_fee_rate_cache() {
 		let estimator = OnchainFeeEstimator::new();
 		let mut update = HashMap::new();
-		update.insert(ConfirmationTarget::OnchainPayment, FeeRate::from_sat_per_kwu(2500));
+		update.insert(
+			LdkConfirmationTarget::AnchorChannelFee.into(),
+			FeeRate::from_sat_per_kwu(2500),
+		);
 		update.insert(ConfirmationTarget::ChannelFunding, FeeRate::from_sat_per_kwu(1500));
 		estimator.set_fee_rate_cache(update);
 
@@ -2442,7 +2446,7 @@ mod tests {
 		let restarted = OnchainFeeEstimator::new();
 		restarted.seed_fee_rate_cache(&read.latest_fee_rate_cache);
 		assert_eq!(
-			restarted.estimate_fee_rate(ConfirmationTarget::OnchainPayment),
+			restarted.estimate_fee_rate(LdkConfirmationTarget::AnchorChannelFee.into()),
 			FeeRate::from_sat_per_kwu(2500)
 		);
 	}
