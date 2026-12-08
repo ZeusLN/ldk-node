@@ -86,18 +86,18 @@ uniffi-default = [
 #lightning-macros = { version = "0.2.0" }
 #lightning-dns-resolver = { version = "0.3.0" }
 
-lightning = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "faf1e513b8e58acba9cd6c6d18d538d27aee1de6", features = ["std"] }
-lightning-types = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "faf1e513b8e58acba9cd6c6d18d538d27aee1de6" }
-lightning-invoice = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "faf1e513b8e58acba9cd6c6d18d538d27aee1de6", features = ["std"] }
-lightning-net-tokio = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "faf1e513b8e58acba9cd6c6d18d538d27aee1de6" }
-lightning-persister = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "faf1e513b8e58acba9cd6c6d18d538d27aee1de6", features = ["tokio"], optional = true }
-lightning-background-processor = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "faf1e513b8e58acba9cd6c6d18d538d27aee1de6" }
-lightning-rapid-gossip-sync = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "faf1e513b8e58acba9cd6c6d18d538d27aee1de6" }
-lightning-block-sync = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "faf1e513b8e58acba9cd6c6d18d538d27aee1de6", features = ["rest-client", "rpc-client", "tokio"], optional = true }
-lightning-transaction-sync = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "faf1e513b8e58acba9cd6c6d18d538d27aee1de6", optional = true }
-lightning-liquidity = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "faf1e513b8e58acba9cd6c6d18d538d27aee1de6", features = ["std"] }
-lightning-macros = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "faf1e513b8e58acba9cd6c6d18d538d27aee1de6" }
-lightning-dns-resolver = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "faf1e513b8e58acba9cd6c6d18d538d27aee1de6", optional = true }
+lightning = { git = "https://github.com/lightningdevkit/rust-lightning", tag = "v0.3-rc5", features = ["std"] }
+lightning-types = { git = "https://github.com/lightningdevkit/rust-lightning", tag = "v0.3-rc5" }
+lightning-invoice = { git = "https://github.com/lightningdevkit/rust-lightning", tag = "v0.3-rc5", features = ["std"] }
+lightning-net-tokio = { git = "https://github.com/lightningdevkit/rust-lightning", tag = "v0.3-rc5" }
+lightning-persister = { git = "https://github.com/lightningdevkit/rust-lightning", tag = "v0.3-rc5", features = ["tokio"], optional = true }
+lightning-background-processor = { git = "https://github.com/lightningdevkit/rust-lightning", tag = "v0.3-rc5" }
+lightning-rapid-gossip-sync = { git = "https://github.com/lightningdevkit/rust-lightning", tag = "v0.3-rc5" }
+lightning-block-sync = { git = "https://github.com/lightningdevkit/rust-lightning", tag = "v0.3-rc5", features = ["rest-client", "rpc-client", "tokio"], optional = true }
+lightning-transaction-sync = { git = "https://github.com/lightningdevkit/rust-lightning", tag = "v0.3-rc5", optional = true }
+lightning-liquidity = { git = "https://github.com/lightningdevkit/rust-lightning", tag = "v0.3-rc5", features = ["std"] }
+lightning-macros = { git = "https://github.com/lightningdevkit/rust-lightning", tag = "v0.3-rc5" }
+lightning-dns-resolver = { git = "https://github.com/lightningdevkit/rust-lightning", tag = "v0.3-rc5", optional = true }
 
 bdk_chain = { version = "0.23.3", default-features = false, features = ["std"] }
 bdk_esplora = { version = "0.22.2", default-features = false, features = ["async-https-rustls", "tokio"], optional = true }
@@ -138,8 +138,8 @@ bitcoin-payment-instructions = { git = "https://github.com/benthecarman/bitcoin-
 winapi = { version = "0.3", features = ["winbase"] }
 
 [dev-dependencies]
-lightning = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "faf1e513b8e58acba9cd6c6d18d538d27aee1de6", features = ["std", "_test_utils"] }
-lightning-persister = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "faf1e513b8e58acba9cd6c6d18d538d27aee1de6", features = ["tokio"] }
+lightning = { git = "https://github.com/lightningdevkit/rust-lightning", tag = "v0.3-rc5", features = ["std", "_test_utils"] }
+lightning-persister = { git = "https://github.com/lightningdevkit/rust-lightning", tag = "v0.3-rc5", features = ["tokio"] }
 rand = { version = "0.9.2", default-features = false, features = ["std", "thread_rng", "os_rng"] }
 proptest = "1.0.0"
 regex = "1.5.6"
@@ -244,3 +244,22 @@ harness = false
 #lightning-liquidity = { path = "../rust-lightning/lightning-liquidity" }
 #lightning-macros = { path = "../rust-lightning/lightning-macros" }
 #lightning-dns-resolver = { path = "../rust-lightning/lightning-dns-resolver" }
+
+# `bitcoin-payment-instructions` pins rust-lightning at faf1e513, a pre-rc5 commit
+# of the 0.3 branch, which would pull in a second copy of LDK. Redirect every
+# rust-lightning dependency, ours and theirs, to v0.3-rc5 on the upstream Forgejo
+# repo (the GitHub repo is a mirror of it) so they all resolve to one copy. Drop
+# this once `bitcoin-payment-instructions` pins v0.3-rc5 or a release.
+[patch."https://github.com/lightningdevkit/rust-lightning"]
+lightning = { git = "https://git.rust-bitcoin.org/lightningdevkit/rust-lightning", tag = "v0.3-rc5" }
+lightning-types = { git = "https://git.rust-bitcoin.org/lightningdevkit/rust-lightning", tag = "v0.3-rc5" }
+lightning-invoice = { git = "https://git.rust-bitcoin.org/lightningdevkit/rust-lightning", tag = "v0.3-rc5" }
+lightning-net-tokio = { git = "https://git.rust-bitcoin.org/lightningdevkit/rust-lightning", tag = "v0.3-rc5" }
+lightning-persister = { git = "https://git.rust-bitcoin.org/lightningdevkit/rust-lightning", tag = "v0.3-rc5" }
+lightning-background-processor = { git = "https://git.rust-bitcoin.org/lightningdevkit/rust-lightning", tag = "v0.3-rc5" }
+lightning-rapid-gossip-sync = { git = "https://git.rust-bitcoin.org/lightningdevkit/rust-lightning", tag = "v0.3-rc5" }
+lightning-block-sync = { git = "https://git.rust-bitcoin.org/lightningdevkit/rust-lightning", tag = "v0.3-rc5" }
+lightning-transaction-sync = { git = "https://git.rust-bitcoin.org/lightningdevkit/rust-lightning", tag = "v0.3-rc5" }
+lightning-liquidity = { git = "https://git.rust-bitcoin.org/lightningdevkit/rust-lightning", tag = "v0.3-rc5" }
+lightning-macros = { git = "https://git.rust-bitcoin.org/lightningdevkit/rust-lightning", tag = "v0.3-rc5" }
+lightning-dns-resolver = { git = "https://git.rust-bitcoin.org/lightningdevkit/rust-lightning", tag = "v0.3-rc5" }
