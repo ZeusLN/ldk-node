@@ -12,6 +12,7 @@ pub mod sqlite_store;
 #[cfg(test)]
 pub(crate) mod test_utils;
 pub(crate) mod utils;
+pub mod vss_sigs_auth;
 pub mod vss_store;
 
 /// The event queue will be persisted under this key.
