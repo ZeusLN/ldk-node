@@ -1247,7 +1247,8 @@ impl Node {
 					peer_info.node_id
 				);
 				// The channel is being created either way, so failing here would have a caller
-				// that retries open a second one. We just won't reconnect to the peer on restart.
+				// that retries open a second one. Until a later call persists the peer, we just
+				// won't reconnect to it.
 				if let Err(e) = self.peer_store.add_peer(peer_info) {
 					log_error!(self.logger, "Failed to persist peer {}: {}", node_id, e);
 				}
