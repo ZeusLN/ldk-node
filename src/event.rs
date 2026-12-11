@@ -1194,10 +1194,8 @@ where
 							&self.channel_manager,
 							&self.config,
 						);
-						let spendable_amount_sats = self
-							.wallet
-							.get_spendable_amount_sats(cur_anchor_reserve_sats)
-							.unwrap_or(0);
+						let spendable_amount_sats =
+							self.wallet.get_funds_for_anchor_reserve_sats(cur_anchor_reserve_sats);
 
 						let required_amount_sats = if anchor_channels_config
 							.trusted_peers_no_reserve

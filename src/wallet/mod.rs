@@ -837,10 +837,16 @@ impl Wallet {
 		Ok((funds.total_sats, funds.spendable_sats(total_anchor_channels_reserve_sats)))
 	}
 
-	pub(crate) fn get_spendable_amount_sats(
-		&self, total_anchor_channels_reserve_sats: u64,
-	) -> Result<u64, Error> {
-		self.get_balances(total_anchor_channels_reserve_sats).map(|(_, s)| s)
+	/// Returns what we hold toward the anchor reserve of another channel, beyond
+	/// `cur_anchor_reserve_sats`, that of our channels.
+	///
+	/// As for the channels we open, reserved outputs don't count, nor do outputs that cost more
+	/// to spend than they hold at our [`ConfirmationTarget::ChannelFunding`] estimate, which
+	/// couldn't pay for a fee-bump at that fee rate.
+	pub(crate) fn get_funds_for_anchor_reserve_sats(&self, cur_anchor_reserve_sats: u64) -> u64 {
+		let fee_rate = self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
+		let funds = self.read_funds(&self.inner.lock().unwrap());
+		funds_around_utxos(&funds, &[], fee_rate).rest_sats.saturating_sub(cur_anchor_reserve_sats)
 	}
 
 	pub(crate) fn list_utxos(&self) -> Result<Vec<crate::WalletUtxo>, Error> {
@@ -1824,7 +1830,7 @@ mod tests {
 		reserve_keep_back_sats, OnchainSendAmount, Wallet,
 	};
 	use crate::config::Config;
-	use crate::fee_estimator::OnchainFeeEstimator;
+	use crate::fee_estimator::{ConfirmationTarget, OnchainFeeEstimator};
 	use crate::io::test_utils::InMemoryStore;
 	use crate::io::{
 		PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE, PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE,
@@ -2192,6 +2198,31 @@ mod tests {
 		wallet.release_splice_ins(SPLICED_CHANNEL);
 		assert_eq!(wallet.get_balances(0).unwrap(), (100_000, 100_000));
 		assert_eq!(check_funds(&wallet, 1, 10_000, 0, 0, None), Ok(10_000));
+	}
+
+	#[test]
+	fn another_channels_anchor_reserve_counts_only_outputs_we_can_spend_for_it() {
+		let wallet = new_test_wallet();
+		for height in 1..=30 {
+			fund_wallet(&wallet, 1_000, height);
+		}
+		// Without an estimate we fall back to 1,000 sat/kW, at which spending an output costs
+		// 272 sats, so all thirty count.
+		assert_eq!(wallet.get_funds_for_anchor_reserve_sats(0), 30_000);
+		assert_eq!(wallet.get_funds_for_anchor_reserve_sats(25_000), 5_000);
+
+		// At 12,500 sat/kW it costs 3,400 sats, more than each holds: we still own them, but
+		// they couldn't pay for a fee-bump.
+		let estimate = (ConfirmationTarget::ChannelFunding, FeeRate::from_sat_per_kwu(12_500));
+		wallet.fee_estimator.set_fee_rate_cache([estimate].into());
+		assert_eq!(wallet.get_balances(0).unwrap(), (30_000, 30_000));
+		assert_eq!(wallet.get_funds_for_anchor_reserve_sats(0), 0);
+
+		// An output worth spending counts, until it's reserved for a channel we're opening.
+		let coin = fund_wallet(&wallet, 100_000, 31);
+		assert_eq!(wallet.get_funds_for_anchor_reserve_sats(25_000), 75_000);
+		assert_eq!(check_funds(&wallet, 1, 50_000, 0, 0, Some(&[coin])), Ok(50_000));
+		assert_eq!(wallet.get_funds_for_anchor_reserve_sats(0), 0);
 	}
 
 	#[test]
