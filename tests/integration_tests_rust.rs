@@ -33,7 +33,7 @@ use ldk_node::payment::{
 	ConfirmationStatus, PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus,
 	QrPaymentResult,
 };
-use ldk_node::{Builder, DynStore, Event, Node, NodeError};
+use ldk_node::{Builder, DynStore, Event, Node, NodeError, UserChannelId};
 use lightning::ln::channelmanager::PaymentId;
 use lightning::routing::gossip::{NodeAlias, NodeId};
 use lightning::routing::router::RouteParametersConfig;
@@ -1044,7 +1044,7 @@ async fn run_splice_channel_test(bitcoind_chain_source: bool) {
 			excessive_splice_out_sats,
 			None
 		),
-		Err(NodeError::ChannelSplicingFailed),
+		Err(NodeError::InsufficientFunds),
 	);
 
 	// Test that splicing and payments fail when there are insufficient funds
@@ -1235,6 +1235,20 @@ async fn splice_channel_with_fee_rate() {
 		);
 	}
 
+	// The fee, about 1,800 sats at this feerate, comes out of the channel balance on top of the
+	// amount, so a splice-out leaving room for only 1,000 sats of it is refused.
+	let outbound_capacity_sats = node_a.list_channels()[0].outbound_capacity_msat / 1_000;
+	assert_eq!(
+		node_a.splice_out(
+			&user_channel_id_a,
+			node_b.node_id(),
+			&address,
+			outbound_capacity_sats - 1_000,
+			Some(fee_rate.into())
+		),
+		Err(NodeError::InsufficientFunds),
+	);
+
 	node_a
 		.splice_out(&user_channel_id_a, node_b.node_id(), &address, 100_000, Some(fee_rate.into()))
 		.unwrap();
@@ -1268,6 +1282,25 @@ async fn splice_channel_with_fee_rate() {
 	expect_channel_ready_event!(node_b, node_a.node_id());
 
 	assert_splice_pays_fee_rate(&node_a, &electrsd.client, txo.txid, fee_rate);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn splice_fails_on_stopped_node() {
+	let (_bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::Esplora(&electrsd);
+	let node = setup_node(&chain_source, random_config(true));
+	node.stop().unwrap();
+
+	let user_channel_id = UserChannelId(42);
+	let address = node.onchain_payment().new_address().unwrap();
+	assert_eq!(
+		node.splice_in(&user_channel_id, node.node_id(), 100_000, None),
+		Err(NodeError::NotRunning),
+	);
+	assert_eq!(
+		node.splice_out(&user_channel_id, node.node_id(), &address, 100_000, None),
+		Err(NodeError::NotRunning),
+	);
 }
 
 /// Asserts that the splice transaction `txid` we funded pays `fee_rate`. Our fee is determined from
