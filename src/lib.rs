@@ -135,8 +135,8 @@ use error::Error;
 pub use event::Event;
 use event::{EventHandler, EventQueue};
 use fee_estimator::{
-	get_fallback_rate_for_target, splice_fee_rate_per_kw, ConfirmationTarget, FeeEstimator,
-	OnchainFeeEstimator, MIN_SPLICE_FEE_RATE,
+	get_fallback_rate_for_target, splice_fee_rate_per_kw, splice_out_fee_sats, ConfirmationTarget,
+	FeeEstimator, OnchainFeeEstimator, MIN_SPLICE_FEE_RATE,
 };
 #[cfg(feature = "uniffi")]
 use ffi::*;
@@ -1581,6 +1581,10 @@ impl Node {
 		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey,
 		splice_amount_sats: u64, min_fee_rate: Option<FfiFeeRate>,
 	) -> Result<(), Error> {
+		if !*self.is_running.read().unwrap() {
+			return Err(Error::NotRunning);
+		}
+
 		let funding_feerate_per_kw = self.resolve_splice_fee_rate(min_fee_rate)?;
 
 		let open_channels =
@@ -1621,12 +1625,20 @@ impl Node {
 			let inputs = self
 				.wallet
 				.select_confirmed_utxos(vec![shared_input], &[shared_output], fee_rate)
-				.map_err(|()| {
-					log_error!(
-						self.logger,
-						"Failed to splice channel: insufficient confirmed UTXOs",
-					);
-					Error::ChannelSplicingFailed
+				.map_err(|e| match e {
+					Error::InsufficientFunds => {
+						log_error!(
+							self.logger,
+							"Failed to splice channel: insufficient confirmed funds to splice in {}sats at {} sat/kwu",
+							splice_amount_sats,
+							funding_feerate_per_kw,
+						);
+						e
+					},
+					_ => {
+						log_error!(self.logger, "Failed to splice channel: unable to select UTXOs");
+						Error::ChannelSplicingFailed
+					},
 				})?;
 
 			// insert channel's funding utxo into the wallet so we can later calculate fees
@@ -1702,6 +1714,10 @@ impl Node {
 		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey, address: &Address,
 		splice_amount_sats: u64, min_fee_rate: Option<FfiFeeRate>,
 	) -> Result<(), Error> {
+		if !*self.is_running.read().unwrap() {
+			return Err(Error::NotRunning);
+		}
+
 		let funding_feerate_per_kw = self.resolve_splice_fee_rate(min_fee_rate)?;
 
 		let open_channels =
@@ -1709,20 +1725,28 @@ impl Node {
 		if let Some(channel_details) =
 			open_channels.iter().find(|c| c.user_channel_id == user_channel_id.0)
 		{
-			let splice_amount_msat =
-				splice_amount_sats.checked_mul(1_000).ok_or(Error::ChannelSplicingFailed)?;
-			if splice_amount_msat > channel_details.outbound_capacity_msat {
-				return Err(Error::ChannelSplicingFailed);
+			let output = bitcoin::TxOut {
+				value: Amount::from_sat(splice_amount_sats),
+				script_pubkey: address.script_pubkey(),
+			};
+
+			// The fee is paid from our channel balance, on top of the amount.
+			let fee_sats = splice_out_fee_sats(&output, funding_feerate_per_kw);
+			let required_msat = splice_amount_sats.saturating_add(fee_sats).saturating_mul(1_000);
+			if required_msat > channel_details.outbound_capacity_msat {
+				log_error!(
+					self.logger,
+					"Failed to splice channel: splice-out of {}sats plus a fee of {}sats exceeds outbound capacity of {}msat",
+					splice_amount_sats,
+					fee_sats,
+					channel_details.outbound_capacity_msat,
+				);
+				return Err(Error::InsufficientFunds);
 			}
 
 			self.wallet.parse_and_validate_address(address)?;
 
-			let contribution = SpliceContribution::SpliceOut {
-				outputs: vec![bitcoin::TxOut {
-					value: Amount::from_sat(splice_amount_sats),
-					script_pubkey: address.script_pubkey(),
-				}],
-			};
+			let contribution = SpliceContribution::SpliceOut { outputs: vec![output] };
 
 			let funding_txo = channel_details.funding_txo.ok_or_else(|| {
 				log_error!(self.logger, "Failed to splice channel: channel not yet ready",);
@@ -1745,7 +1769,16 @@ impl Node {
 					None,
 				)
 				.map_err(|e| {
-					log_error!(self.logger, "Failed to splice channel: {:?}", e);
+					// LDK checks our balance net of the commitment fee against the post-splice
+					// reserve, rather than our outbound capacity, so a splice-out at the limit can
+					// still be refused here.
+					log_error!(
+						self.logger,
+						"Failed to splice out {}sats at {} sat/kwu: {:?}",
+						splice_amount_sats,
+						funding_feerate_per_kw,
+						e
+					);
 					Error::ChannelSplicingFailed
 				})
 		} else {
