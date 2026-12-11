@@ -152,6 +152,65 @@ async fn channel_open_fails_when_funds_insufficient() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn open_channel_reserves_its_inputs_until_the_wallet_syncs() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::Esplora(&electrsd);
+	let (node_a, node_b) = setup_two_nodes(&chain_source, false, true, false);
+
+	// Each node holds a single output. Node B's covers the anchor reserve of the channels it
+	// accepts.
+	let premine_amount_sat = 500_000;
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![
+			node_a.onchain_payment().new_address().unwrap(),
+			node_b.onchain_payment().new_address().unwrap(),
+		],
+		Amount::from_sat(premine_amount_sat),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	assert_eq!(node_a.list_balances().spendable_onchain_balance_sats, premine_amount_sat);
+
+	let first_funding_txo = open_channel(&node_a, &node_b, 100_000, false, &electrsd).await;
+
+	// The first channel's funding transaction spends node A's output. Until its wallet syncs, it
+	// knows neither the transaction nor its change: it still holds the output, but has nothing to
+	// open a second channel with, or to send.
+	let balances = node_a.list_balances();
+	assert_eq!(balances.total_onchain_balance_sats, premine_amount_sat);
+	assert_eq!(balances.spendable_onchain_balance_sats, 0);
+	assert_eq!(
+		Err(NodeError::InsufficientFunds),
+		node_a.open_channel(
+			node_b.node_id(),
+			node_b.listening_addresses().unwrap().first().unwrap().clone(),
+			100_000,
+			None,
+			None,
+		)
+	);
+	let addr_b = node_b.onchain_payment().new_address().unwrap();
+	assert_eq!(
+		Err(NodeError::InsufficientFunds),
+		node_a.onchain_payment().send_all_to_address(&addr_b, false, None)
+	);
+
+	// The sync shows it the funding transaction, and the second channel is funded from its
+	// change.
+	node_a.sync_wallets().unwrap();
+	let second_funding_txo = open_channel(&node_a, &node_b, 100_000, false, &electrsd).await;
+	let second_funding_tx = electrsd.client.transaction_get(&second_funding_txo.txid).unwrap();
+	assert_eq!(second_funding_tx.input.len(), 1);
+	assert_eq!(second_funding_tx.input[0].previous_output.txid, first_funding_txo.txid);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn open_channel_fee_does_not_spend_anchor_reserve() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = TestChainSource::Esplora(&electrsd);
@@ -827,10 +886,8 @@ async fn multi_hop_sending() {
 
 	open_channel(&nodes[0], &nodes[1], 100_000, true, &electrsd).await;
 	open_channel(&nodes[1], &nodes[2], 1_000_000, true, &electrsd).await;
-	// We need to sync wallets in-between back-to-back channel opens from the same node so BDK
-	// wallet picks up on the broadcast funding tx and doesn't double-spend itself.
-	//
-	// TODO: Remove once fixed in BDK.
+	// The second channel a node opens is funded from the change of its first, which its wallet
+	// only learns of at a sync.
 	nodes[1].sync_wallets().unwrap();
 	open_channel(&nodes[1], &nodes[3], 1_000_000, true, &electrsd).await;
 	open_channel(&nodes[2], &nodes[4], 1_000_000, true, &electrsd).await;
@@ -3217,16 +3274,20 @@ async fn do_lsps2_client_service_integration(client_trusts_lsp: bool) {
 	let payer_node = payer_builder.build(payer_config.node_entropy.into()).unwrap();
 	payer_node.start().unwrap();
 
-	let service_addr = service_node.onchain_payment().new_address().unwrap();
-	let client_addr = client_node.onchain_payment().new_address().unwrap();
-	let payer_addr = payer_node.onchain_payment().new_address().unwrap();
+	// The service opens three JIT channels below without syncing its wallet in between. Each
+	// needs an output of its own: a funding transaction's inputs are reserved until the wallet
+	// sees them spent, and it only learns of the change at a sync.
+	let mut funded_addrs: Vec<_> =
+		(0..3).map(|_| service_node.onchain_payment().new_address().unwrap()).collect();
+	funded_addrs.push(client_node.onchain_payment().new_address().unwrap());
+	funded_addrs.push(payer_node.onchain_payment().new_address().unwrap());
 
 	let premine_amount_sat = 10_000_000;
 
 	premine_and_distribute_funds(
 		&bitcoind.client,
 		&electrsd.client,
-		vec![service_addr, client_addr, payer_addr],
+		funded_addrs,
 		Amount::from_sat(premine_amount_sat),
 	)
 	.await;

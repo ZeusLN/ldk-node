@@ -174,6 +174,7 @@ use types::{
 pub use types::{
 	ChannelDetails, CustomTlvRecord, DynStore, PeerDetails, SyncAndAsyncKVStore, UserChannelId,
 };
+use wallet::SpliceInInputs;
 pub use {
 	bip39, bitcoin, lightning, lightning_invoice, lightning_liquidity, lightning_types, tokio,
 	vss_client,
@@ -1254,25 +1255,24 @@ impl Node {
 			},
 			Err(e) => {
 				log_error!(self.logger, "Failed to initiate channel creation: {:?}", e);
-				self.wallet.remove_pending_funding(user_channel_id);
+				self.wallet.release_funding(user_channel_id);
 				Err(Error::ChannelCreationFailed { message: format!("{:?}", e) })
 			},
 		}
 	}
 
 	/// Checks that a splice-in of `splice_amount_sats` at `funding_feerate_per_kw`, spending the
-	/// `input_count` inputs coin selection picked, worth `inputs_sats`, leaves the anchor reserve
-	/// of our confirmed funds, the only ones a splice spends. Outputs that cost more to spend than
-	/// they hold at that feerate don't count toward it, as for channel opens. Fails with
-	/// [`Error::InsufficientFunds`] otherwise.
+	/// inputs coin selection picked, leaves the anchor reserve of our confirmed funds, the only
+	/// ones a splice spends. Outputs that cost more to spend than they hold at that feerate don't
+	/// count toward it, as for channel opens. Fails with [`Error::InsufficientFunds`] otherwise.
 	///
 	/// The fee for our contribution is paid from the same on-chain funds as the amount, and coin
 	/// selection doesn't keep the anchor reserve aside. As LDK negotiates the splice at exactly
 	/// this feerate, the most it takes from our wallet is known before we start it.
 	fn check_funds_for_splice_in(
-		&self, inputs_sats: u64, input_count: usize, splice_amount_sats: u64,
-		funding_feerate_per_kw: u32,
+		&self, selection: &SpliceInInputs, splice_amount_sats: u64, funding_feerate_per_kw: u32,
 	) -> Result<(), Error> {
+		let (inputs_sats, input_count) = (selection.inputs_sats, selection.inputs.len());
 		let required_funds_sats = splice_in_max_wallet_spend_sats(
 			inputs_sats,
 			input_count,
@@ -1290,11 +1290,8 @@ impl Node {
 		);
 		let cur_anchor_reserve_sats =
 			total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
-		let fee_rate = bitcoin::FeeRate::from_sat_per_kwu(u64::from(funding_feerate_per_kw));
-		let available_funds_sats = self
-			.wallet
-			.get_economical_confirmed_amount_sats(fee_rate)
-			.saturating_sub(cur_anchor_reserve_sats);
+		let available_funds_sats =
+			selection.economical_confirmed_sats.saturating_sub(cur_anchor_reserve_sats);
 		if required_funds_sats > available_funds_sats {
 			log_error!(
 				self.logger,
@@ -1619,9 +1616,14 @@ impl Node {
 
 			let fee_rate = bitcoin::FeeRate::from_sat_per_kwu(u64::from(funding_feerate_per_kw));
 
-			let (inputs, inputs_sats) = self
+			let selection = self
 				.wallet
-				.select_confirmed_utxos(vec![shared_input], &[shared_output], fee_rate)
+				.select_confirmed_utxos(
+					user_channel_id.0,
+					vec![shared_input],
+					&[shared_output],
+					fee_rate,
+				)
 				.map_err(|e| match e {
 					Error::InsufficientFunds => {
 						log_error!(
@@ -1638,49 +1640,58 @@ impl Node {
 					},
 				})?;
 
-			self.check_funds_for_splice_in(
-				inputs_sats,
-				inputs.len(),
-				splice_amount_sats,
-				funding_feerate_per_kw,
-			)?;
-
-			// insert channel's funding utxo into the wallet so we can later calculate fees
-			// correctly when viewing this splice-in.
-			self.wallet.insert_txo(funding_txo.into_bitcoin_outpoint(), funding_output)?;
-
-			let change_address = self.wallet.get_new_internal_address()?;
-
-			let contribution = SpliceContribution::SpliceIn {
-				value: Amount::from_sat(splice_amount_sats),
-				inputs,
-				change_script: Some(change_address.script_pubkey()),
-			};
-
-			self.channel_manager
-				.splice_channel(
-					&channel_details.channel_id,
-					&counterparty_node_id,
-					contribution,
+			// The selected inputs are reserved for this splice from here on. If it isn't started,
+			// they're released again.
+			let selected_outpoints: Vec<OutPoint> =
+				selection.inputs.iter().map(|input| input.outpoint()).collect();
+			let start_splice = || -> Result<(), Error> {
+				self.check_funds_for_splice_in(
+					&selection,
+					splice_amount_sats,
 					funding_feerate_per_kw,
-					None,
-				)
-				.map_err(|e| {
-					log_error!(self.logger, "Failed to splice channel: {:?}", e);
-					let tx = bitcoin::Transaction {
-						version: bitcoin::transaction::Version::TWO,
-						lock_time: bitcoin::absolute::LockTime::ZERO,
-						input: vec![],
-						output: vec![bitcoin::TxOut {
-							value: Amount::ZERO,
-							script_pubkey: change_address.script_pubkey(),
-						}],
-					};
-					match self.wallet.cancel_tx(&tx) {
-						Ok(()) => Error::ChannelSplicingFailed,
-						Err(e) => e,
-					}
-				})
+				)?;
+
+				// insert channel's funding utxo into the wallet so we can later calculate fees
+				// correctly when viewing this splice-in.
+				self.wallet.insert_txo(funding_txo.into_bitcoin_outpoint(), funding_output)?;
+
+				let change_address = self.wallet.get_new_internal_address()?;
+
+				let contribution = SpliceContribution::SpliceIn {
+					value: Amount::from_sat(splice_amount_sats),
+					inputs: selection.inputs,
+					change_script: Some(change_address.script_pubkey()),
+				};
+
+				self.channel_manager
+					.splice_channel(
+						&channel_details.channel_id,
+						&counterparty_node_id,
+						contribution,
+						funding_feerate_per_kw,
+						None,
+					)
+					.map_err(|e| {
+						log_error!(self.logger, "Failed to splice channel: {:?}", e);
+						let tx = bitcoin::Transaction {
+							version: bitcoin::transaction::Version::TWO,
+							lock_time: bitcoin::absolute::LockTime::ZERO,
+							input: vec![],
+							output: vec![bitcoin::TxOut {
+								value: Amount::ZERO,
+								script_pubkey: change_address.script_pubkey(),
+							}],
+						};
+						match self.wallet.cancel_tx(&tx) {
+							Ok(()) => Error::ChannelSplicingFailed,
+							Err(e) => e,
+						}
+					})
+			};
+			start_splice().map_err(|e| {
+				self.wallet.release_splice_in_inputs(user_channel_id.0, &selected_outpoints);
+				e
+			})
 		} else {
 			log_error!(
 				self.logger,
