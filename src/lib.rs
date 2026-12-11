@@ -134,9 +134,13 @@ pub use error::Error as NodeError;
 use error::Error;
 pub use event::Event;
 use event::{EventHandler, EventQueue};
-use fee_estimator::{ConfirmationTarget, FeeEstimator, OnchainFeeEstimator};
+use fee_estimator::{
+	get_fallback_rate_for_target, splice_fee_rate_per_kw, ConfirmationTarget, FeeEstimator,
+	OnchainFeeEstimator, MIN_SPLICE_FEE_RATE,
+};
 #[cfg(feature = "uniffi")]
 use ffi::*;
+use ffi::{maybe_map_fee_rate_opt, FfiFeeRate};
 use gossip::GossipSource;
 use graph::NetworkGraph;
 use io::utils::write_node_metrics;
@@ -1521,14 +1525,53 @@ impl Node {
 		Ok(max_amount)
 	}
 
+	/// Returns the feerate, in sat/kW, for a splice we initiate: `min_fee_rate` if set, raised to
+	/// the 253 sat/kW floor if below it, otherwise our [`ConfirmationTarget::ChannelFunding`]
+	/// estimate.
+	///
+	/// Returns [`Error::InvalidFeeRate`] if `min_fee_rate` is below 1 sat/vB (250 sat/kW).
+	fn resolve_splice_fee_rate(&self, min_fee_rate: Option<FfiFeeRate>) -> Result<u32, Error> {
+		if let Some(fee_rate) = maybe_map_fee_rate_opt(min_fee_rate) {
+			return splice_fee_rate_per_kw(fee_rate).ok_or_else(|| {
+				log_error!(
+					self.logger,
+					"Failed to splice channel: fee rate of {} sat/kwu is below {} sat/kwu or out of range",
+					fee_rate.to_sat_per_kwu(),
+					MIN_SPLICE_FEE_RATE.to_sat_per_kwu(),
+				);
+				Error::InvalidFeeRate
+			});
+		}
+		self.fee_estimator.ensure_estimates_available()?;
+		let fee_rate = self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
+		Ok(fee_rate.to_sat_per_kwu().try_into().unwrap_or_else(|_| {
+			let fallback_rate = get_fallback_rate_for_target(ConfirmationTarget::ChannelFunding);
+			log_error!(
+				self.logger,
+				"Splice fee rate estimate of {} sat/kwu is out of range, using {} sat/kwu instead",
+				fee_rate.to_sat_per_kwu(),
+				fallback_rate
+			);
+			debug_assert!(false);
+			fallback_rate
+		}))
+	}
+
 	/// Add funds from the on-chain wallet into an existing channel.
 	///
 	/// This provides for increasing a channel's outbound liquidity without re-balancing or closing
 	/// it. Once negotiation with the counterparty is complete, the channel remains operational
 	/// while waiting for a new funding transaction to confirm.
 	///
-	/// Returns [`Error::FeerateEstimationUpdateFailed`] if the node started without fee rate
-	/// estimates and no fee rate update has succeeded since.
+	/// If `min_fee_rate` is not set and the node started without fee rate estimates, this returns
+	/// [`Error::FeerateEstimationUpdateFailed`] until a fee rate update succeeds.
+	///
+	/// If `min_fee_rate` is set, it will be used as the feerate for our contribution to the splice
+	/// transaction instead of a feerate estimate retrieved from the configured chain source.
+	/// Despite the name, it is the exact feerate: the splice is never negotiated at a higher one.
+	/// As a splice can't be fee-bumped, a feerate below 253 sat/kW, the floor applied to our
+	/// estimates, is raised to it, and one below 250 sat/kW (1 sat/vB) returns
+	/// [`Error::InvalidFeeRate`].
 	///
 	/// # Experimental API
 	///
@@ -1536,9 +1579,9 @@ impl Node {
 	/// this classification may change in the future.
 	pub fn splice_in(
 		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey,
-		splice_amount_sats: u64,
+		splice_amount_sats: u64, min_fee_rate: Option<FfiFeeRate>,
 	) -> Result<(), Error> {
-		self.fee_estimator.ensure_estimates_available()?;
+		let funding_feerate_per_kw = self.resolve_splice_fee_rate(min_fee_rate)?;
 
 		let open_channels =
 			self.channel_manager.list_channels_with_counterparty(&counterparty_node_id);
@@ -1573,7 +1616,7 @@ impl Node {
 				script_pubkey: funding_output.script_pubkey.clone(),
 			};
 
-			let fee_rate = self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
+			let fee_rate = bitcoin::FeeRate::from_sat_per_kwu(u64::from(funding_feerate_per_kw));
 
 			let inputs = self
 				.wallet
@@ -1596,14 +1639,6 @@ impl Node {
 				value: Amount::from_sat(splice_amount_sats),
 				inputs,
 				change_script: Some(change_address.script_pubkey()),
-			};
-
-			let funding_feerate_per_kw: u32 = match fee_rate.to_sat_per_kwu().try_into() {
-				Ok(fee_rate) => fee_rate,
-				Err(_) => {
-					debug_assert!(false);
-					fee_estimator::get_fallback_rate_for_target(ConfirmationTarget::ChannelFunding)
-				},
 			};
 
 			self.channel_manager
@@ -1648,8 +1683,15 @@ impl Node {
 	/// it. Once negotiation with the counterparty is complete, the channel remains operational
 	/// while waiting for a new funding transaction to confirm.
 	///
-	/// Returns [`Error::FeerateEstimationUpdateFailed`] if the node started without fee rate
-	/// estimates and no fee rate update has succeeded since.
+	/// If `min_fee_rate` is not set and the node started without fee rate estimates, this returns
+	/// [`Error::FeerateEstimationUpdateFailed`] until a fee rate update succeeds.
+	///
+	/// If `min_fee_rate` is set, it will be used as the feerate for our contribution to the splice
+	/// transaction instead of a feerate estimate retrieved from the configured chain source.
+	/// Despite the name, it is the exact feerate: the splice is never negotiated at a higher one.
+	/// As a splice can't be fee-bumped, a feerate below 253 sat/kW, the floor applied to our
+	/// estimates, is raised to it, and one below 250 sat/kW (1 sat/vB) returns
+	/// [`Error::InvalidFeeRate`].
 	///
 	/// # Experimental API
 	///
@@ -1658,9 +1700,9 @@ impl Node {
 	/// in the future.
 	pub fn splice_out(
 		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey, address: &Address,
-		splice_amount_sats: u64,
+		splice_amount_sats: u64, min_fee_rate: Option<FfiFeeRate>,
 	) -> Result<(), Error> {
-		self.fee_estimator.ensure_estimates_available()?;
+		let funding_feerate_per_kw = self.resolve_splice_fee_rate(min_fee_rate)?;
 
 		let open_channels =
 			self.channel_manager.list_channels_with_counterparty(&counterparty_node_id);
@@ -1680,16 +1722,6 @@ impl Node {
 					value: Amount::from_sat(splice_amount_sats),
 					script_pubkey: address.script_pubkey(),
 				}],
-			};
-
-			let fee_rate = self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
-			let funding_feerate_per_kw: u32 = match fee_rate.to_sat_per_kwu().try_into() {
-				Ok(fee_rate) => fee_rate,
-				Err(_) => {
-					debug_assert!(false, "FeeRate should always fit within u32");
-					log_error!(self.logger, "FeeRate should always fit within u32");
-					fee_estimator::get_fallback_rate_for_target(ConfirmationTarget::ChannelFunding)
-				},
 			};
 
 			let funding_txo = channel_details.funding_txo.ok_or_else(|| {

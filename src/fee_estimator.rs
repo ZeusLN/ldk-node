@@ -253,6 +253,22 @@ pub(crate) fn get_fallback_rate_for_ldk_target(target: LdkConfirmationTarget) ->
 	}
 }
 
+/// The lowest feerate we accept for a splice we initiate: 1 sat/vB, or 250 sat/kW.
+pub(crate) const MIN_SPLICE_FEE_RATE: FeeRate = FeeRate::from_sat_per_vb_unchecked(1);
+
+/// Returns the feerate, in sat/kW, to initiate a splice at for a requested `fee_rate`, or `None` if
+/// it's below [`MIN_SPLICE_FEE_RATE`] or doesn't fit a `u32`.
+///
+/// As a splice can't be fee-bumped, a feerate from 1 sat/vB up to the floor we apply to our own
+/// estimates, [`FEERATE_FLOOR_SATS_PER_KW`], is raised to that floor, so the splice confirms. A
+/// lower one is refused: it's also what a feerate in sat/vB given as sat/kW looks like.
+pub(crate) fn splice_fee_rate_per_kw(fee_rate: FeeRate) -> Option<u32> {
+	if fee_rate < MIN_SPLICE_FEE_RATE {
+		return None;
+	}
+	u32::try_from(fee_rate.to_sat_per_kwu()).ok().map(|rate| rate.max(FEERATE_FLOOR_SATS_PER_KW))
+}
+
 pub(crate) fn get_all_conf_targets() -> [ConfirmationTarget; 10] {
 	[
 		ConfirmationTarget::OnchainPayment,
@@ -303,6 +319,37 @@ pub(crate) fn apply_post_estimation_adjustments(
 			FeeRate::from_sat_per_kwu(slightly_bump)
 		},
 		_ => estimated_rate,
+	}
+}
+
+#[cfg(test)]
+mod splice_tests {
+	use bitcoin::FeeRate;
+	use lightning::chain::chaininterface::FEERATE_FLOOR_SATS_PER_KW;
+
+	use super::{splice_fee_rate_per_kw, MIN_SPLICE_FEE_RATE};
+
+	#[test]
+	fn splice_fee_rate_from_1_sat_per_vb_is_raised_to_the_floor() {
+		let floor = FEERATE_FLOOR_SATS_PER_KW;
+		assert_eq!(MIN_SPLICE_FEE_RATE.to_sat_per_kwu(), 250);
+		assert_eq!(splice_fee_rate_per_kw(FeeRate::from_sat_per_vb_unchecked(1)), Some(floor));
+		assert_eq!(splice_fee_rate_per_kw(FeeRate::from_sat_per_kwu(252)), Some(floor));
+		assert_eq!(splice_fee_rate_per_kw(FeeRate::from_sat_per_kwu(253)), Some(253));
+		// There's no upper bound, as for our estimates.
+		assert_eq!(splice_fee_rate_per_kw(FeeRate::from_sat_per_vb_unchecked(300)), Some(75_000));
+	}
+
+	#[test]
+	fn splice_fee_rate_below_1_sat_per_vb_is_refused() {
+		assert_eq!(splice_fee_rate_per_kw(FeeRate::ZERO), None);
+		assert_eq!(splice_fee_rate_per_kw(FeeRate::from_sat_per_kwu(249)), None);
+		// 10 sat/vB given as sat/kW.
+		assert_eq!(splice_fee_rate_per_kw(FeeRate::from_sat_per_kwu(10)), None);
+		assert_eq!(
+			splice_fee_rate_per_kw(FeeRate::from_sat_per_kwu(u64::from(u32::MAX) + 1)),
+			None
+		);
 	}
 }
 
