@@ -859,7 +859,7 @@ where
 				) {
 					Ok(_) => {},
 					Err(e) => {
-						self.wallet.remove_pending_funding(user_channel_id);
+						self.wallet.release_funding(user_channel_id);
 						// TODO: We just silently fail here. Eventually we will need to remember
 						// the pending requests and regularly retry opening the channel until we
 						// succeed.

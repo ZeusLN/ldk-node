@@ -25,7 +25,13 @@ pub struct BalanceDetails {
 	/// This includes any sufficiently confirmed funds, minus
 	/// [`total_anchor_channels_reserve_sats`].
 	///
+	/// It leaves out the outputs that the funding transaction of a channel we're opening or a
+	/// splice-in spends, from when they're selected until our wallet sees them spent at a sync,
+	/// which also shows it their change. Until then they still count toward
+	/// [`total_onchain_balance_sats`].
+	///
 	/// [`total_anchor_channels_reserve_sats`]: Self::total_anchor_channels_reserve_sats
+	/// [`total_onchain_balance_sats`]: Self::total_onchain_balance_sats
 	pub spendable_onchain_balance_sats: u64,
 	/// The share of our total balance that we retain as an emergency reserve to (hopefully) be
 	/// able to spend the Anchor outputs when one of our channels is closed.

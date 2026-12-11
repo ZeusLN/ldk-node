@@ -17,7 +17,8 @@ use bitcoin::secp256k1::PublicKey;
 use bitcoin::{Amount, OutPoint};
 use lightning::events::bump_transaction::BumpTransactionEvent;
 use lightning::events::{
-	ClosureReason, Event as LdkEvent, PaymentFailureReason, PaymentPurpose, ReplayEvent,
+	ClosureReason, Event as LdkEvent, FundingInfo, PaymentFailureReason, PaymentPurpose,
+	ReplayEvent,
 };
 use lightning::impl_writeable_tlv_based_enum;
 use lightning::ln::channelmanager::{FailureCode, PaymentId};
@@ -551,17 +552,13 @@ where
 				let cur_height = self.channel_manager.current_best_block().height;
 				let locktime = LockTime::from_height(cur_height).unwrap_or(LockTime::ZERO);
 
-				// Sign the final funding transaction and broadcast it. The anchor reserve counts
-				// this channel and every other one we have or are opening now.
+				// Sign the final funding transaction and broadcast it.
 				let channel_amount = Amount::from_sat(channel_value_satoshis);
-				let total_anchor_reserve_sats =
-					crate::total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
 				match self.wallet.create_funding_transaction(
 					output_script,
 					channel_amount,
 					user_channel_id,
 					locktime,
-					total_anchor_reserve_sats,
 				) {
 					Ok(final_tx) => {
 						let needs_manual_broadcast =
@@ -592,6 +589,11 @@ where
 								final_tx,
 							)
 						};
+
+						// LDK didn't take the funding transaction, so it won't be broadcast.
+						if result.is_err() {
+							self.wallet.release_funding(user_channel_id);
+						}
 
 						match result {
 							Ok(()) => {},
@@ -1525,8 +1527,10 @@ where
 			} => {
 				log_info!(self.logger, "Channel {} closed due to: {}", channel_id, reason);
 
-				// A channel closed before its funding transaction was built won't be funded.
-				self.wallet.remove_pending_funding(user_channel_id);
+				// A funding transaction not built yet never will be. One that was, and the inputs of
+				// a splice-in, stay reserved, as they may have been broadcast: LDK reports those
+				// that weren't with `DiscardFunding` and `SpliceFailed`.
+				self.wallet.release_pending_funding(user_channel_id);
 
 				let closed_at_timestamp = SystemTime::now()
 					.duration_since(UNIX_EPOCH)
@@ -1563,7 +1567,14 @@ where
 					},
 				};
 			},
-			LdkEvent::DiscardFunding { .. } => {},
+			LdkEvent::DiscardFunding { funding_info, .. } => {
+				// A funding transaction we broadcast ourselves, as for LSPS2, comes as its outpoint.
+				let funding_txid = match funding_info {
+					FundingInfo::Tx { transaction } => transaction.compute_txid(),
+					FundingInfo::OutPoint { outpoint } => outpoint.txid,
+				};
+				self.wallet.release_discarded_funding(funding_txid);
+			},
 			LdkEvent::HTLCIntercepted {
 				requested_next_hop_scid,
 				intercept_id,
@@ -1780,6 +1791,7 @@ where
 				user_channel_id,
 				counterparty_node_id,
 				abandoned_funding_txo,
+				contributed_inputs,
 				contributed_outputs,
 				..
 			} => {
@@ -1810,6 +1822,8 @@ where
 					log_error!(self.logger, "Failed reclaiming unused addresses: {}", e);
 					return Err(ReplayEvent());
 				}
+				// The inputs we contributed aren't spent after all.
+				self.wallet.release_splice_in_inputs(user_channel_id, &contributed_inputs);
 
 				let event = Event::SpliceFailed {
 					channel_id,
