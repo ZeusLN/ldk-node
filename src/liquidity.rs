@@ -50,7 +50,10 @@ use crate::runtime::Runtime;
 use crate::types::{
 	Broadcaster, ChannelManager, DynStore, KeysManager, LiquidityManager, PeerManager, Wallet,
 };
-use crate::{total_anchor_channels_reserve_sats, Config, Error};
+use crate::{
+	new_channel_anchor_reserve_sats, total_anchor_channels_reserve_sats, Config, Error,
+	FundingAmount,
+};
 
 const LIQUIDITY_REQUEST_TIMEOUT_SECS: u64 = 5;
 
@@ -806,24 +809,22 @@ where
 					* service_config.channel_over_provisioning_ppm as u64)
 					/ 1_000_000;
 				let channel_amount_sats = (amt_to_forward_msat + over_provisioning_msat) / 1000;
-				let cur_anchor_reserve_sats =
-					total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
-				let spendable_amount_sats =
-					self.wallet.get_spendable_amount_sats(cur_anchor_reserve_sats).unwrap_or(0);
-				let required_funds_sats = channel_amount_sats
-					+ self.config.anchor_channels_config.as_ref().map_or(0, |c| {
-						if init_features.supports_anchors_zero_fee_htlc_tx()
-							&& !c.trusted_peers_no_reserve.contains(&their_network_key)
-						{
-							c.per_channel_reserve_sats
-						} else {
-							0
-						}
-					});
-				if spendable_amount_sats < required_funds_sats {
-					log_error!(self.logger,
-						"Unable to create channel due to insufficient funds. Available: {}sats, Required: {}sats",
-						spendable_amount_sats, required_funds_sats
+				if let Err(e) = self.wallet.check_funds_for_new_channel(
+					user_channel_id,
+					FundingAmount::Exact { amount_sats: channel_amount_sats },
+					total_anchor_channels_reserve_sats(&self.channel_manager, &self.config),
+					new_channel_anchor_reserve_sats(
+						&self.config,
+						&init_features,
+						&their_network_key,
+					),
+					None,
+				) {
+					log_error!(
+						self.logger,
+						"Failed to open LSPS2 channel to {}: {}",
+						their_network_key,
+						e
 					);
 					// TODO: We just silently fail here. Eventually we will need to remember
 					// the pending requests and regularly retry opening the channel until we
@@ -858,6 +859,7 @@ where
 				) {
 					Ok(_) => {},
 					Err(e) => {
+						self.wallet.remove_pending_funding(user_channel_id);
 						// TODO: We just silently fail here. Eventually we will need to remember
 						// the pending requests and regularly retry opening the channel until we
 						// succeed.
