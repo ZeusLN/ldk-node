@@ -7,7 +7,7 @@
 
 use core::future::Future;
 use core::task::{Poll, Waker};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -17,7 +17,8 @@ use bitcoin::secp256k1::PublicKey;
 use bitcoin::{Amount, OutPoint};
 use lightning::events::bump_transaction::BumpTransactionEvent;
 use lightning::events::{
-	ClosureReason, Event as LdkEvent, PaymentFailureReason, PaymentPurpose, ReplayEvent,
+	ClosureReason, Event as LdkEvent, FundingInfo, PaymentFailureReason, PaymentPurpose,
+	ReplayEvent,
 };
 use lightning::impl_writeable_tlv_based_enum;
 use lightning::ln::channelmanager::{FailureCode, PaymentId};
@@ -36,7 +37,6 @@ use rand::{rng, Rng};
 use crate::config::{may_announce_channel, Config};
 use crate::connection::ConnectionManager;
 use crate::data_store::DataStoreUpdateResult;
-use crate::fee_estimator::ConfirmationTarget;
 use crate::io::{
 	EVENT_QUEUE_PERSISTENCE_KEY, EVENT_QUEUE_PERSISTENCE_PRIMARY_NAMESPACE,
 	EVENT_QUEUE_PERSISTENCE_SECONDARY_NAMESPACE,
@@ -498,8 +498,6 @@ where
 	static_invoice_store: Option<StaticInvoiceStore>,
 	onion_messenger: Arc<OnionMessenger>,
 	om_mailbox: Option<Arc<OnionMessageMailbox>>,
-	pending_funding_utxos: Arc<Mutex<HashMap<u128, Vec<OutPoint>>>>,
-	pending_fund_max: Arc<Mutex<HashSet<u128>>>,
 }
 
 impl<L: Deref + Clone + Sync + Send + 'static> EventHandler<L>
@@ -516,8 +514,7 @@ where
 		closed_channel_store: Arc<ClosedChannelStore>,
 		static_invoice_store: Option<StaticInvoiceStore>, onion_messenger: Arc<OnionMessenger>,
 		om_mailbox: Option<Arc<OnionMessageMailbox>>, runtime: Arc<Runtime>, logger: L,
-		config: Arc<Config>, pending_funding_utxos: Arc<Mutex<HashMap<u128, Vec<OutPoint>>>>,
-		pending_fund_max: Arc<Mutex<HashSet<u128>>>,
+		config: Arc<Config>,
 	) -> Self {
 		Self {
 			event_queue,
@@ -537,8 +534,6 @@ where
 			static_invoice_store,
 			onion_messenger,
 			om_mailbox,
-			pending_funding_utxos,
-			pending_fund_max,
 		}
 	}
 
@@ -553,26 +548,17 @@ where
 			} => {
 				// Construct the raw transaction with the output that is paid the amount of the
 				// channel.
-				let confirmation_target = ConfirmationTarget::ChannelFunding;
-
 				// We set nLockTime to the current height to discourage fee sniping.
 				let cur_height = self.channel_manager.current_best_block().height;
 				let locktime = LockTime::from_height(cur_height).unwrap_or(LockTime::ZERO);
-
-				// Look up and remove any pending UTXOs for coin control.
-				let pending_utxos =
-					self.pending_funding_utxos.lock().unwrap().remove(&user_channel_id);
-				// Clean up fund_max flag if present.
-				self.pending_fund_max.lock().unwrap().remove(&user_channel_id);
 
 				// Sign the final funding transaction and broadcast it.
 				let channel_amount = Amount::from_sat(channel_value_satoshis);
 				match self.wallet.create_funding_transaction(
 					output_script,
 					channel_amount,
-					confirmation_target,
+					user_channel_id,
 					locktime,
-					pending_utxos,
 				) {
 					Ok(final_tx) => {
 						let needs_manual_broadcast =
@@ -603,6 +589,11 @@ where
 								final_tx,
 							)
 						};
+
+						// LDK didn't take the funding transaction, so it won't be broadcast.
+						if result.is_err() {
+							self.wallet.release_funding(user_channel_id);
+						}
 
 						match result {
 							Ok(()) => {},
@@ -1204,10 +1195,8 @@ where
 							&self.channel_manager,
 							&self.config,
 						);
-						let spendable_amount_sats = self
-							.wallet
-							.get_spendable_amount_sats(cur_anchor_reserve_sats)
-							.unwrap_or(0);
+						let spendable_amount_sats =
+							self.wallet.get_funds_for_anchor_reserve_sats(cur_anchor_reserve_sats);
 
 						let required_amount_sats = if anchor_channels_config
 							.trusted_peers_no_reserve
@@ -1536,6 +1525,11 @@ where
 			} => {
 				log_info!(self.logger, "Channel {} closed due to: {}", channel_id, reason);
 
+				// A funding transaction not built yet never will be. One that was, and the inputs of
+				// a splice-in, stay reserved, as they may have been broadcast: LDK reports those
+				// that weren't with `DiscardFunding` and `SpliceFailed`.
+				self.wallet.release_pending_funding(user_channel_id);
+
 				let closed_at_timestamp = SystemTime::now()
 					.duration_since(UNIX_EPOCH)
 					.unwrap_or(Duration::from_secs(0))
@@ -1571,7 +1565,14 @@ where
 					},
 				};
 			},
-			LdkEvent::DiscardFunding { .. } => {},
+			LdkEvent::DiscardFunding { funding_info, .. } => {
+				// A funding transaction we broadcast ourselves, as for LSPS2, comes as its outpoint.
+				let funding_txid = match funding_info {
+					FundingInfo::Tx { transaction } => transaction.compute_txid(),
+					FundingInfo::OutPoint { outpoint } => outpoint.txid,
+				};
+				self.wallet.release_discarded_funding(funding_txid);
+			},
 			LdkEvent::HTLCIntercepted {
 				requested_next_hop_scid,
 				intercept_id,
@@ -1788,6 +1789,7 @@ where
 				user_channel_id,
 				counterparty_node_id,
 				abandoned_funding_txo,
+				contributed_inputs,
 				contributed_outputs,
 				..
 			} => {
@@ -1818,6 +1820,8 @@ where
 					log_error!(self.logger, "Failed reclaiming unused addresses: {}", e);
 					return Err(ReplayEvent());
 				}
+				// The inputs we contributed aren't spent after all.
+				self.wallet.release_splice_in_inputs(user_channel_id, &contributed_inputs);
 
 				let event = Event::SpliceFailed {
 					channel_id,

@@ -74,6 +74,9 @@ proptest! {
 			for (node, next_node) in nodes.iter().zip(nodes.iter().cycle().skip(1)) {
 				let funding_txo = open_channel(node, next_node, funding_amount_sat, true, &electrsd).await;
 				nodes_funding_tx.insert(node.node_id(), funding_txo);
+				// Each node accepts a channel too. To cover its anchor reserve, the node needs
+				// the change of its own funding transaction, which its wallet learns of at a sync.
+				node.sync_wallets().unwrap();
 			}
 
 			generate_blocks_and_wait(bitcoind, electrs, 6).await;

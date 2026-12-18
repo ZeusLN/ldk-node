@@ -47,8 +47,13 @@ where
 			return Ok(());
 		}
 
-		locked_peers.insert(peer_info.node_id, peer_info);
-		self.persist_peers(&*locked_peers)
+		// Persist the peer before keeping it, so that after a failed write the next call for it
+		// tries again rather than finding it here.
+		let mut updated_peers = locked_peers.clone();
+		updated_peers.insert(peer_info.node_id, peer_info);
+		self.persist_peers(&updated_peers)?;
+		*locked_peers = updated_peers;
+		Ok(())
 	}
 
 	pub(crate) fn remove_peer(&self, node_id: &PublicKey) -> Result<(), Error> {
@@ -149,13 +154,120 @@ impl_writeable_tlv_based!(PeerInfo, {
 
 #[cfg(test)]
 mod tests {
+	use std::future::Future;
+	use std::pin::Pin;
 	use std::str::FromStr;
+	use std::sync::atomic::{AtomicBool, Ordering};
 	use std::sync::Arc;
 
+	use lightning::io;
+	use lightning::util::persist::KVStore;
 	use lightning::util::test_utils::TestLogger;
 
 	use super::*;
 	use crate::io::test_utils::InMemoryStore;
+
+	/// A store whose writes fail while `fail_writes` is set.
+	struct WriteFailingStore {
+		inner: InMemoryStore,
+		fail_writes: AtomicBool,
+	}
+
+	impl KVStoreSync for WriteFailingStore {
+		fn read(
+			&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
+		) -> io::Result<Vec<u8>> {
+			KVStoreSync::read(&self.inner, primary_namespace, secondary_namespace, key)
+		}
+
+		fn write(
+			&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
+		) -> io::Result<()> {
+			if self.fail_writes.load(Ordering::Acquire) {
+				return Err(io::Error::new(io::ErrorKind::Other, "write failed"));
+			}
+			KVStoreSync::write(&self.inner, primary_namespace, secondary_namespace, key, buf)
+		}
+
+		fn remove(
+			&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
+		) -> io::Result<()> {
+			KVStoreSync::remove(&self.inner, primary_namespace, secondary_namespace, key, lazy)
+		}
+
+		fn list(
+			&self, primary_namespace: &str, secondary_namespace: &str,
+		) -> io::Result<Vec<String>> {
+			KVStoreSync::list(&self.inner, primary_namespace, secondary_namespace)
+		}
+	}
+
+	impl KVStore for WriteFailingStore {
+		fn read(
+			&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
+		) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, io::Error>> + 'static + Send>> {
+			let res = KVStoreSync::read(self, primary_namespace, secondary_namespace, key);
+			Box::pin(async move { res })
+		}
+
+		fn write(
+			&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
+		) -> Pin<Box<dyn Future<Output = Result<(), io::Error>> + 'static + Send>> {
+			let res = KVStoreSync::write(self, primary_namespace, secondary_namespace, key, buf);
+			Box::pin(async move { res })
+		}
+
+		fn remove(
+			&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
+		) -> Pin<Box<dyn Future<Output = Result<(), io::Error>> + 'static + Send>> {
+			let res = KVStoreSync::remove(self, primary_namespace, secondary_namespace, key, lazy);
+			Box::pin(async move { res })
+		}
+
+		fn list(
+			&self, primary_namespace: &str, secondary_namespace: &str,
+		) -> Pin<Box<dyn Future<Output = Result<Vec<String>, io::Error>> + 'static + Send>>
+		{
+			let res = KVStoreSync::list(self, primary_namespace, secondary_namespace);
+			Box::pin(async move { res })
+		}
+	}
+
+	#[test]
+	fn a_peer_that_failed_to_persist_is_persisted_by_the_next_call() {
+		let failing_store = Arc::new(WriteFailingStore {
+			inner: InMemoryStore::new(),
+			fail_writes: AtomicBool::new(true),
+		});
+		let store: Arc<DynStore> = failing_store.clone();
+		let logger = Arc::new(TestLogger::new());
+		let peer_store = PeerStore::new(Arc::clone(&store), Arc::clone(&logger));
+
+		let node_id = PublicKey::from_str(
+			"0276607124ebe6a6c9338517b6f485825b27c2dcc0b9fc2aa6a4c0df91194e5993",
+		)
+		.unwrap();
+		let address = SocketAddress::from_str("127.0.0.1:9738").unwrap();
+		let peer_info = PeerInfo { node_id, address };
+
+		assert_eq!(peer_store.add_peer(peer_info.clone()), Err(Error::PersistenceFailed));
+		assert_eq!(peer_store.get_peer(&node_id), None);
+
+		failing_store.fail_writes.store(false, Ordering::Release);
+		peer_store.add_peer(peer_info.clone()).unwrap();
+		assert_eq!(peer_store.get_peer(&node_id), Some(peer_info.clone()));
+
+		let persisted_bytes = KVStoreSync::read(
+			&*store,
+			PEER_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
+			PEER_INFO_PERSISTENCE_SECONDARY_NAMESPACE,
+			PEER_INFO_PERSISTENCE_KEY,
+		)
+		.unwrap();
+		let deser_peer_store =
+			PeerStore::read(&mut &persisted_bytes[..], (Arc::clone(&store), logger)).unwrap();
+		assert_eq!(deser_peer_store.list_peers(), vec![peer_info]);
+	}
 
 	#[test]
 	fn peer_info_persistence() {
