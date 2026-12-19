@@ -17,7 +17,7 @@ use bdk_wallet::template::Bip84;
 use bdk_wallet::{KeychainKind, Wallet as BdkWallet};
 use bitcoin::bip32::{ChildNumber, Xpriv};
 use bitcoin::key::Secp256k1;
-use bitcoin::secp256k1::PublicKey;
+use bitcoin::secp256k1::{PublicKey, SecretKey};
 use bitcoin::{BlockHash, Network};
 use lightning::chain::{chainmonitor, BestBlock, Watch};
 use lightning::io::Cursor;
@@ -56,6 +56,7 @@ use crate::io::sqlite_store::SqliteStore;
 use crate::io::utils::{
 	read_external_pathfinding_scores_from_cache, read_node_metrics, write_node_metrics,
 };
+use crate::io::vss_sigs_auth::SigsAuthProvider;
 use crate::io::vss_store::VssStoreBuilder;
 use crate::io::{
 	self, CLOSED_CHANNEL_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
@@ -743,6 +744,27 @@ impl NodeBuilder {
 		self.build_with_store(node_entropy, Arc::new(dual_store))
 	}
 
+	/// Builds a [`Node`] instance with a dual-write store (VSS + local SQLite) backend and
+	/// according to the options previously configured.
+	///
+	/// Authenticates to VSS with a [`SigsAuthProvider`], which signs a new `Authorization`
+	/// header with `signing_key` for every request, so the header never outlives the server's
+	/// time window however long the node runs. `fixed_headers` are sent with every request too.
+	/// All writes go to both stores (local first, then VSS best-effort).
+	/// Reads go to local SQLite only; VSS is read as fallback only during restore-from-seed.
+	pub fn build_with_dual_store_and_sigs_auth(
+		&self, node_entropy: NodeEntropy, vss_url: String, store_id: String,
+		signing_key: SecretKey, fixed_headers: HashMap<String, String>,
+	) -> Result<Node, BuildError> {
+		let header_provider = Arc::new(SigsAuthProvider::new(signing_key, fixed_headers));
+		self.build_with_dual_store_and_header_provider(
+			node_entropy,
+			vss_url,
+			store_id,
+			header_provider,
+		)
+	}
+
 	/// Builds a [`Node`] instance according to the options previously configured.
 	pub fn build_with_store(
 		&self, node_entropy: NodeEntropy, kv_store: Arc<DynStore>,
@@ -1162,6 +1184,36 @@ impl ArcedNodeBuilder {
 				vss_url,
 				store_id,
 				header_provider,
+			)
+			.map(Arc::new)
+	}
+
+	/// Builds a [`Node`] instance with a dual-write store (VSS + local SQLite) backend and
+	/// according to the options previously configured.
+	///
+	/// Authenticates to VSS by signing a new `Authorization` header with `signing_key` (a
+	/// 32-byte secp256k1 secret key) for every request. `fixed_headers` are sent with every
+	/// request too. Fails with [`BuildError::KVStoreSetupFailed`] if `signing_key` is not a valid
+	/// secret key.
+	/// All writes go to both stores (local first, then VSS best-effort).
+	/// Reads go to local SQLite only; VSS is read as fallback only during restore-from-seed.
+	///
+	/// [VSS]: https://github.com/lightningdevkit/vss-server/blob/main/README.md
+	pub fn build_with_dual_store_and_sigs_auth(
+		&self, node_entropy: Arc<NodeEntropy>, vss_url: String, store_id: String,
+		signing_key: Vec<u8>, fixed_headers: HashMap<String, String>,
+	) -> Result<Arc<Node>, BuildError> {
+		let signing_key =
+			SecretKey::from_slice(&signing_key).map_err(|_| BuildError::KVStoreSetupFailed)?;
+		self.inner
+			.read()
+			.unwrap()
+			.build_with_dual_store_and_sigs_auth(
+				*node_entropy,
+				vss_url,
+				store_id,
+				signing_key,
+				fixed_headers,
 			)
 			.map(Arc::new)
 	}
