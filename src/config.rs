@@ -101,6 +101,75 @@ pub(crate) const TX_BROADCAST_TIMEOUT_SECS: u64 = 5;
 // Increased from upstream default of 5s to accommodate mobile network conditions.
 pub(crate) const RGS_SYNC_TIMEOUT_SECS: u64 = 30;
 
+/// The default balanced SHRINCS tree depth (`2^8 = 256` compact stateful signatures).
+pub const DEFAULT_SHRINCS_TREE_DEPTH: u8 = 8;
+
+/// The maximum balanced SHRINCS tree depth accepted by [`P2mrWalletConfig`].
+pub const MAX_SHRINCS_TREE_DEPTH: u8 = 16;
+
+/// The spend path used when spending from a Pay-to-Merkle-Root (P2MR) wallet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum P2mrSpendPath {
+	/// Spend through the SHRINCS post-quantum script leaf (`OP_CHECKSHRINCS`).
+	///
+	/// Uses compact stateful signatures when local counter state is available, and falls back
+	/// automatically to stateless signatures (5,777 bytes) when no local state exists or the
+	/// stateful tree is exhausted.
+	Shrincs,
+	/// Spend through the classical BIP 340 secp256k1 leaf (`OP_CHECKSIG`).
+	Ecc,
+}
+
+/// Configuration for a Pay-to-Merkle-Root (P2MR, BIP 360) wallet with SHRINCS signing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct P2mrWalletConfig {
+	/// The default spend path used when building and signing transactions.
+	///
+	/// Defaults to [`P2mrSpendPath::Shrincs`].
+	pub default_spend_path: P2mrSpendPath,
+	/// Depth of the balanced SHRINCS stateful tree (`2^depth` stateful signatures).
+	///
+	/// Defaults to [`DEFAULT_SHRINCS_TREE_DEPTH`] (`8`, i.e., 256 stateful signatures).
+	/// Must be in `1..=16`.
+	pub shrincs_tree_depth: u8,
+	/// Whether to register a brand-new SHRINCS key in the local state store if the wallet is
+	/// newly created and the key is not already tracked locally.
+	///
+	/// Set this to `true` ONLY when creating a freshly generated wallet whose seed has never been
+	/// used before. Leave `false` (the default) when restoring a wallet from a mnemonic backup so
+	/// the node safely uses the stateless SHRINCS fallback instead of risking stateful counter
+	/// reuse.
+	pub register_fresh_shrincs_state: bool,
+}
+
+impl Default for P2mrWalletConfig {
+	fn default() -> Self {
+		Self {
+			default_spend_path: P2mrSpendPath::Shrincs,
+			shrincs_tree_depth: DEFAULT_SHRINCS_TREE_DEPTH,
+			register_fresh_shrincs_state: false,
+		}
+	}
+}
+
+/// The local stateful signing state of the wallet's SHRINCS key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShrincsKeyState {
+	/// Compact stateful signing is active.
+	Stateful {
+		/// The next one-time leaf counter that will be consumed.
+		next_counter: u64,
+		/// How many compact stateful signatures remain before falling back to stateless.
+		remaining: u64,
+	},
+	/// No local state exists for this key (for example, after restoring from a mnemonic).
+	/// All SHRINCS signatures safely use the stateless fallback path (5,777 bytes).
+	Stateless,
+	/// The stateful tree is exhausted. All SHRINCS signatures safely use the stateless fallback
+	/// path (5,777 bytes).
+	Exhausted,
+}
+
 /// The length in bytes of our wallets' keys seed.
 pub const WALLET_KEYS_SEED_LEN: usize = 64;
 

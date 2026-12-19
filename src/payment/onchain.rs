@@ -11,7 +11,7 @@ use std::sync::{Arc, RwLock};
 
 use bitcoin::{Address, OutPoint, Txid};
 
-use crate::config::Config;
+use crate::config::{Config, P2mrSpendPath, ShrincsKeyState};
 use crate::error::Error;
 use crate::ffi::{maybe_map_fee_rate_opt, FfiFeeRate};
 use crate::logger::{log_info, LdkLogger, Logger};
@@ -175,5 +175,30 @@ impl OnchainPayment {
 
 		let fee_rate_opt = maybe_map_fee_rate_opt(fee_rate);
 		self.wallet.send_to_address(address, send_amount, fee_rate_opt, Some(utxos))
+	}
+
+	/// Returns the active P2MR spend path (`Shrincs` or `Ecc`), or `None` if this node is using a
+	/// standard BIP 84 wallet.
+	pub fn p2mr_spend_path(&self) -> Option<P2mrSpendPath> {
+		self.wallet.p2mr_spend_path()
+	}
+
+	/// Sets the spend path (`Shrincs` or `Ecc`) used for subsequent transactions from a P2MR
+	/// wallet. Returns [`Error::WalletOperationFailed`] if this node is not configured as a P2MR
+	/// wallet.
+	pub fn set_p2mr_spend_path(&self, spend_path: P2mrSpendPath) -> Result<(), Error> {
+		self.wallet.set_p2mr_spend_path(spend_path)
+	}
+
+	/// Returns the hex-encoded 48-byte SHRINCS public key for a P2MR wallet, or `None` for a
+	/// standard BIP 84 wallet.
+	pub fn shrincs_public_key(&self) -> Option<String> {
+		self.wallet.shrincs_public_key()
+	}
+
+	/// Returns the local stateful signing state of the wallet's SHRINCS key, or `None` for a
+	/// standard BIP 84 wallet.
+	pub fn shrincs_key_state(&self) -> Result<Option<ShrincsKeyState>, Error> {
+		self.wallet.shrincs_key_state()
 	}
 }

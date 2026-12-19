@@ -109,6 +109,7 @@ interface Builder {
 	void set_log_facade_logger();
 	void set_custom_logger(LogWriter log_writer);
 	void set_network(Network network);
+	void set_p2mr_wallet(P2mrWalletConfig config);
 	[Throws=BuildError]
 	void set_listening_addresses(sequence<SocketAddress> listening_addresses);
 	[Throws=BuildError]
@@ -293,6 +294,24 @@ interface SpontaneousPayment {
 	void send_probes(u64 amount_msat, PublicKey node_id);
 };
 
+enum P2mrSpendPath {
+	"Shrincs",
+	"Ecc",
+};
+
+dictionary P2mrWalletConfig {
+	P2mrSpendPath default_spend_path;
+	u8 shrincs_tree_depth;
+	boolean register_fresh_shrincs_state;
+};
+
+[Enum]
+interface ShrincsKeyState {
+	Stateful(u64 next_counter, u64 remaining);
+	Stateless();
+	Exhausted();
+};
+
 dictionary WalletUtxo {
 	string txid;
 	u32 vout;
@@ -314,6 +333,12 @@ interface OnchainPayment {
 	Txid send_to_address_with_utxos([ByRef]Address address, u64 amount_sats, sequence<OutPoint> utxos, FeeRate? fee_rate);
 	[Throws=NodeError]
 	Txid send_all_to_address_with_utxos([ByRef]Address address, boolean retain_reserves, sequence<OutPoint> utxos, FeeRate? fee_rate);
+	P2mrSpendPath? p2mr_spend_path();
+	[Throws=NodeError]
+	void set_p2mr_spend_path(P2mrSpendPath spend_path);
+	string? shrincs_public_key();
+	[Throws=NodeError]
+	ShrincsKeyState? shrincs_key_state();
 };
 
 interface FeeRate {
