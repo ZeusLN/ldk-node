@@ -299,15 +299,21 @@ dependencies = [
 
 [[package]]
 name = "bdk_chain"
-version = "0.23.2"
+version = "0.23.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b5d691fd092aacec7e05046b7d04897d58d6d65ed3152cb6cf65dababcfabed"
+checksum = "17dc15a280b922a2d52fb183ad25974859d241ec37ec46580ca602ad00ada52d"
 dependencies = [
  "bdk_core",
  "bitcoin",
  "miniscript",
  "serde",
 ]
+
+[[package]]
+name = "bdk_coin_select"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "43064fa3dd1d3a8b24079cfcb5ede6b785857edc782277f17a1736511ccc1916"
 
 [[package]]
 name = "bdk_core"
@@ -353,6 +359,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "bdk_shrincs"
+version = "0.1.0"
+source = "git+https://github.com/SatoshiPortal/bdk-hashcover?rev=30a15c6995f0318682f0fbda78baf60ad2d5305c#30a15c6995f0318682f0fbda78baf60ad2d5305c"
+dependencies = [
+ "bitcoin_hashes",
+]
+
+[[package]]
+name = "bdk_tx"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "40406c9952f15ed30893826bd83b7d67b6bf11d56574c1efc3db3a5d70cdfcea"
+dependencies = [
+ "bdk_coin_select",
+ "miniscript",
+ "rand 0.8.5",
+ "rand_core 0.6.4",
+]
+
+[[package]]
 name = "bdk_wallet"
 version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -360,6 +386,21 @@ checksum = "b03f1e31ccc562f600981f747d2262b84428cbff52c9c9cdf14d15fb15bd2286"
 dependencies = [
  "bdk_chain",
  "bip39",
+ "bitcoin",
+ "miniscript",
+ "rand_core 0.6.4",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "bdk_wallet"
+version = "4.0.0-alpha.0"
+source = "git+https://github.com/SatoshiPortal/bdk-hashcover?rev=30a15c6995f0318682f0fbda78baf60ad2d5305c#30a15c6995f0318682f0fbda78baf60ad2d5305c"
+dependencies = [
+ "bdk_chain",
+ "bdk_shrincs",
+ "bdk_tx",
  "bitcoin",
  "miniscript",
  "rand_core 0.6.4",
@@ -1864,7 +1905,7 @@ dependencies = [
  "bdk_chain",
  "bdk_electrum 0.23.2",
  "bdk_esplora",
- "bdk_wallet",
+ "bdk_wallet 2.3.0",
  "bip21",
  "bip39",
  "bitcoin",
@@ -1904,7 +1945,7 @@ dependencies = [
  "bdk_chain",
  "bdk_electrum 0.24.1",
  "bdk_esplora",
- "bdk_wallet",
+ "bdk_wallet 4.0.0-alpha.0",
  "bip21",
  "bip39",
  "bitcoin",
@@ -2386,9 +2427,8 @@ checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 
 [[package]]
 name = "miniscript"
-version = "12.3.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "487906208f38448e186e3deb02f2b8ef046a9078b0de00bdb28bf4fb9b76951c"
+version = "12.3.8"
+source = "git+https://github.com/SatoshiPortal/bdk-hashcover?rev=6db34cb14f8b40e9a9603f52b5036f554a472d39#6db34cb14f8b40e9a9603f52b5036f554a472d39"
 dependencies = [
  "bech32",
  "bitcoin",

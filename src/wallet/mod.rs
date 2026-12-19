@@ -14,8 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use bdk_chain::spk_client::{FullScanRequest, SyncRequest};
 use bdk_wallet::descriptor::ExtendedDescriptor;
-#[allow(deprecated)]
-use bdk_wallet::SignOptions;
+use bdk_wallet::miniscript::descriptor::KeyMapWrapper;
 use bdk_wallet::{KeychainKind, LocalOutput, PersistedWallet, TxBuilder, Update};
 use bitcoin::address::NetworkUnchecked;
 use bitcoin::blockdata::constants::WITNESS_SCALE_FACTOR;
@@ -69,9 +68,14 @@ pub(crate) mod persist;
 mod reserved;
 pub(crate) mod ser;
 
+pub(crate) enum WalletSigner {
+	Bip84(KeyMapWrapper),
+}
+
 pub(crate) struct Wallet {
 	// A BDK on-chain wallet.
 	inner: Mutex<PersistedWallet<KVStoreWalletPersister>>,
+	signer: Mutex<WalletSigner>,
 	persister: Mutex<KVStoreWalletPersister>,
 	broadcaster: Arc<Broadcaster>,
 	fee_estimator: Arc<OnchainFeeEstimator>,
@@ -155,16 +159,18 @@ impl Funds {
 
 impl Wallet {
 	pub(crate) fn new(
-		wallet: bdk_wallet::PersistedWallet<KVStoreWalletPersister>,
+		wallet: bdk_wallet::PersistedWallet<KVStoreWalletPersister>, signer: WalletSigner,
 		wallet_persister: KVStoreWalletPersister, broadcaster: Arc<Broadcaster>,
 		fee_estimator: Arc<OnchainFeeEstimator>, payment_store: Arc<PaymentStore>,
 		config: Arc<Config>, logger: Arc<Logger>,
 	) -> Self {
 		let inner = Mutex::new(wallet);
+		let signer = Mutex::new(signer);
 		let persister = Mutex::new(wallet_persister);
 		let reserved_outpoints = Mutex::new(ReservedOutpoints::default());
 		Self {
 			inner,
+			signer,
 			persister,
 			broadcaster,
 			fee_estimator,
@@ -173,6 +179,40 @@ impl Wallet {
 			logger,
 			reserved_outpoints,
 		}
+	}
+
+	fn sign_and_finalize_psbt(
+		&self, locked_wallet: &PersistedWallet<KVStoreWalletPersister>, psbt: &mut Psbt,
+		require_all_finalized: bool,
+	) -> Result<bool, Error> {
+		let signer = self.signer.lock().unwrap();
+		match &*signer {
+			WalletSigner::Bip84(keymap) => {
+				if let Err((_signed, errors)) = psbt.sign(keymap, locked_wallet.secp_ctx()) {
+					// When signing a partially owned PSBT (e.g. LDK bump/splice tx), foreign inputs
+					// may report missing-key errors; only fail if we require full finalization or
+					// if finalizing owned inputs fails.
+					if require_all_finalized {
+						log_error!(self.logger, "Failed to sign PSBT: {:?}", errors);
+						return Err(Error::OnchainTxSigningFailed);
+					}
+					log_trace!(
+						self.logger,
+						"Partial PSBT sign reported non-owned input errors: {:?}",
+						errors
+					);
+				}
+			},
+		}
+
+		let finalized = locked_wallet.finalize_psbt(psbt).map_err(|err| {
+			log_error!(self.logger, "Failed to finalize PSBT: {}", err);
+			Error::OnchainTxSigningFailed
+		})?;
+		if require_all_finalized && !finalized {
+			return Err(Error::OnchainTxCreationFailed);
+		}
+		Ok(finalized)
 	}
 
 	pub(crate) fn get_full_scan_request(&self) -> FullScanRequest<KeychainKind> {
@@ -419,17 +459,7 @@ impl Wallet {
 		)?;
 		log_trace!(self.logger, "Created funding PSBT: {:?}", psbt);
 
-		match locked_wallet.sign(&mut psbt, SignOptions::default()) {
-			Ok(finalized) => {
-				if !finalized {
-					return Err(Error::OnchainTxCreationFailed);
-				}
-			},
-			Err(err) => {
-				log_error!(self.logger, "Failed to create funding transaction: {}", err);
-				return Err(err.into());
-			},
-		}
+		self.sign_and_finalize_psbt(&locked_wallet, &mut psbt, true)?;
 
 		let mut locked_persister = self.persister.lock().unwrap();
 		locked_wallet.persist(&mut locked_persister).map_err(|e| {
@@ -829,7 +859,13 @@ impl Wallet {
 		let mut locked_wallet = self.inner.lock().unwrap();
 		let mut locked_persister = self.persister.lock().unwrap();
 
-		locked_wallet.cancel_tx(tx);
+		for txout in &tx.output {
+			if let Some((keychain, index)) =
+				locked_wallet.derivation_of_spk(txout.script_pubkey.clone())
+			{
+				locked_wallet.unmark_used(keychain, index);
+			}
+		}
 		locked_wallet.persist(&mut locked_persister).map_err(|e| {
 			log_error!(self.logger, "Failed to persist wallet: {}", e);
 			Error::PersistenceFailed
@@ -1082,17 +1118,7 @@ impl Wallet {
 				_ => {},
 			}
 
-			match locked_wallet.sign(&mut psbt, SignOptions::default()) {
-				Ok(finalized) => {
-					if !finalized {
-						return Err(Error::OnchainTxCreationFailed);
-					}
-				},
-				Err(err) => {
-					log_error!(self.logger, "Failed to create transaction: {}", err);
-					return Err(err.into());
-				},
-			}
+			self.sign_and_finalize_psbt(&locked_wallet, &mut psbt, true)?;
 
 			let mut locked_persister = self.persister.lock().unwrap();
 			locked_wallet.persist(&mut locked_persister).map_err(|e| {
@@ -1365,16 +1391,12 @@ impl Wallet {
 			}
 		}
 
-		let mut sign_options = SignOptions::default();
-		sign_options.trust_witness_utxo = true;
-
-		match locked_wallet.sign(&mut psbt, sign_options) {
-			Ok(finalized) => debug_assert!(!finalized),
-			Err(e) => {
-				log_error!(self.logger, "Failed to sign owned inputs: {}", e);
-				return Err(());
+		let finalized = self.sign_and_finalize_psbt(&locked_wallet, &mut psbt, false).map_err(
+			|e| {
+				log_error!(self.logger, "Failed to sign owned inputs: {:?}", e);
 			},
-		}
+		)?;
+		debug_assert!(!finalized);
 
 		match psbt.extract_tx() {
 			Ok(tx) => Ok(tx),
@@ -1390,23 +1412,14 @@ impl Wallet {
 	fn sign_psbt_inner(&self, mut psbt: Psbt) -> Result<Transaction, ()> {
 		let locked_wallet = self.inner.lock().unwrap();
 
-		// While BDK populates both `witness_utxo` and `non_witness_utxo` fields, LDK does not. As
-		// BDK by default doesn't trust the witness UTXO to account for the Segwit bug, we must
-		// disable it here as otherwise we fail to sign.
-		let mut sign_options = SignOptions::default();
-		sign_options.trust_witness_utxo = true;
-
-		match locked_wallet.sign(&mut psbt, sign_options) {
-			Ok(_finalized) => {
-				// BDK will fail to finalize for all LDK-provided inputs of the PSBT. Unfortunately
-				// we can't check more fine grained if it succeeded for all the other inputs here,
-				// so we just ignore the returned `finalized` bool.
+		// BDK will fail to finalize for all LDK-provided inputs of the PSBT. Unfortunately we
+		// can't check more fine grained if it succeeded for all the other inputs here, so we just
+		// ignore the returned `finalized` bool.
+		let _finalized = self.sign_and_finalize_psbt(&locked_wallet, &mut psbt, false).map_err(
+			|e| {
+				log_error!(self.logger, "Failed to sign transaction: {:?}", e);
 			},
-			Err(err) => {
-				log_error!(self.logger, "Failed to sign transaction: {}", err);
-				return Err(());
-			},
-		}
+		)?;
 
 		let tx = psbt.extract_tx().map_err(|e| {
 			log_error!(self.logger, "Failed to extract transaction: {}", e);
@@ -1861,7 +1874,19 @@ mod tests {
 		let config = Arc::new(Config { network: Network::Regtest, ..Default::default() });
 		let store: Arc<DynStore> = Arc::new(InMemoryStore::new());
 		let mut persister = KVStoreWalletPersister::new(Arc::clone(&store), Arc::clone(&logger));
-		let bdk_wallet = bdk_wallet::Wallet::create(EXTERNAL_DESCRIPTOR, INTERNAL_DESCRIPTOR)
+		use bdk_wallet::descriptor::IntoWalletDescriptor;
+		use bdk_wallet::miniscript::descriptor::KeyMapWrapper;
+
+		let secp = bitcoin::secp256k1::Secp256k1::new();
+		let (ext_desc, mut keymap) = EXTERNAL_DESCRIPTOR
+			.into_wallet_descriptor(&secp, bitcoin::NetworkKind::Test)
+			.unwrap();
+		let (int_desc, int_keymap) = INTERNAL_DESCRIPTOR
+			.into_wallet_descriptor(&secp, bitcoin::NetworkKind::Test)
+			.unwrap();
+		keymap.extend(int_keymap);
+		let signer = super::WalletSigner::Bip84(KeyMapWrapper::from(keymap));
+		let bdk_wallet = bdk_wallet::Wallet::create(ext_desc, int_desc)
 			.network(Network::Regtest)
 			.create_wallet(&mut persister)
 			.unwrap();
@@ -1874,6 +1899,7 @@ mod tests {
 		));
 		Wallet::new(
 			bdk_wallet,
+			signer,
 			persister,
 			Arc::new(Broadcaster::new(Arc::clone(&logger))),
 			Arc::new(OnchainFeeEstimator::new()),

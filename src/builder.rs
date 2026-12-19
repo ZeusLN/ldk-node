@@ -13,6 +13,8 @@ use std::sync::{Arc, Mutex, Once, RwLock};
 use std::time::SystemTime;
 use std::{fmt, fs};
 
+use bdk_wallet::descriptor::IntoWalletDescriptor;
+use bdk_wallet::miniscript::descriptor::KeyMapWrapper;
 use bdk_wallet::template::Bip84;
 use bdk_wallet::{KeychainKind, Wallet as BdkWallet};
 use bitcoin::bip32::{ChildNumber, Xpriv};
@@ -1342,14 +1344,27 @@ fn build_with_store_internal(
 		BuildError::WalletSetupFailed
 	})?;
 
-	let descriptor = Bip84(xprv, KeychainKind::External);
-	let change_descriptor = Bip84(xprv, KeychainKind::Internal);
+	let secp_wallet = Secp256k1::new();
+	let network_kind = bitcoin::NetworkKind::from(config.network);
+	let (descriptor, mut keymap) = Bip84(xprv, KeychainKind::External)
+		.into_wallet_descriptor(&secp_wallet, network_kind)
+		.map_err(|e| {
+			log_error!(logger, "Failed to build external descriptor: {}", e);
+			BuildError::WalletSetupFailed
+		})?;
+	let (change_descriptor, change_keymap) = Bip84(xprv, KeychainKind::Internal)
+		.into_wallet_descriptor(&secp_wallet, network_kind)
+		.map_err(|e| {
+			log_error!(logger, "Failed to build internal descriptor: {}", e);
+			BuildError::WalletSetupFailed
+		})?;
+	keymap.extend(change_keymap);
+	let wallet_signer = crate::wallet::WalletSigner::Bip84(KeyMapWrapper::from(keymap));
 	let mut wallet_persister =
 		KVStoreWalletPersister::new(Arc::clone(&kv_store), Arc::clone(&logger));
 	let wallet_opt = BdkWallet::load()
 		.descriptor(KeychainKind::External, Some(descriptor.clone()))
 		.descriptor(KeychainKind::Internal, Some(change_descriptor.clone()))
-		.extract_keys()
 		.check_network(config.network)
 		.load_wallet(&mut wallet_persister)
 		.map_err(|e| match e {
@@ -1403,6 +1418,7 @@ fn build_with_store_internal(
 
 	let wallet = Arc::new(Wallet::new(
 		bdk_wallet,
+		wallet_signer,
 		wallet_persister,
 		Arc::clone(&tx_broadcaster),
 		Arc::clone(&fee_estimator),

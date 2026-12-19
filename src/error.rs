@@ -11,8 +11,6 @@ use bdk_chain::bitcoin::psbt::ExtractTxError as BdkExtractTxError;
 use bdk_chain::local_chain::CannotConnectError as BdkChainConnectionError;
 use bdk_chain::tx_graph::CalculateFeeError as BdkChainCalculateFeeError;
 use bdk_wallet::error::CreateTxError as BdkCreateTxError;
-#[allow(deprecated)]
-use bdk_wallet::signer::SignerError as BdkSignerError;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 /// An error that possibly needs to be handled by the user.
@@ -221,13 +219,6 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
-
-#[allow(deprecated)]
-impl From<BdkSignerError> for Error {
-	fn from(_: BdkSignerError) -> Self {
-		Self::OnchainTxSigningFailed
-	}
-}
 
 impl From<BdkCreateTxError> for Error {
 	fn from(e: BdkCreateTxError) -> Self {
