@@ -107,25 +107,53 @@ pub const DEFAULT_SHRINCS_TREE_DEPTH: u8 = 8;
 /// The maximum balanced SHRINCS tree depth accepted by [`P2mrWalletConfig`].
 pub const MAX_SHRINCS_TREE_DEPTH: u8 = 16;
 
+/// The descriptor policy used when constructing a Pay-to-Merkle-Root (P2MR, BIP 360) wallet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum P2mrDescriptorPolicy {
+	/// Single-leaf double-bagged hybrid: `mr(multi_mr(2, <ecc>, shrincs(<pk>)))`.
+	///
+	/// Every spend requires BOTH a BIP 340 secp256k1 Schnorr signature and a SHRINCS
+	/// post-quantum signature, with no alternative spend leaf in the Merkle tree.
+	Hybrid,
+	/// Dual-leaf Hashcover policy: `mr({pk_mr(<ecc>), pk_mr(shrincs(<pk>))})`.
+	///
+	/// Either the classical secp256k1 leaf or the SHRINCS post-quantum leaf can spend
+	/// independently.
+	DualLeaf,
+}
+
 /// The spend path used when spending from a Pay-to-Merkle-Root (P2MR) wallet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum P2mrSpendPath {
-	/// Spend through the SHRINCS post-quantum script leaf (`OP_CHECKSHRINCS`).
+	/// Double-bagged hybrid spend: requires both secp256k1 and SHRINCS signatures in the single
+	/// 2-of-2 leaf (`OP_CHECKSIG` + `OP_CHECKSHRINCSADD`).
+	///
+	/// Uses compact stateful SHRINCS signatures when local counter state is available, and falls
+	/// back automatically to stateless SHRINCS signatures (5,777 bytes) when no local state exists
+	/// or the stateful tree is exhausted.
+	Hybrid,
+	/// Spend through the SHRINCS post-quantum script leaf (`OP_CHECKSHRINCS`) in a dual-leaf
+	/// wallet.
 	///
 	/// Uses compact stateful signatures when local counter state is available, and falls back
 	/// automatically to stateless signatures (5,777 bytes) when no local state exists or the
 	/// stateful tree is exhausted.
 	Shrincs,
-	/// Spend through the classical BIP 340 secp256k1 leaf (`OP_CHECKSIG`).
+	/// Spend through the classical BIP 340 secp256k1 leaf (`OP_CHECKSIG`) in a dual-leaf wallet.
 	Ecc,
 }
 
 /// Configuration for a Pay-to-Merkle-Root (P2MR, BIP 360) wallet with SHRINCS signing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct P2mrWalletConfig {
+	/// The descriptor policy for the P2MR sub-wallet.
+	///
+	/// Defaults to [`P2mrDescriptorPolicy::Hybrid`] (double-bagged 2-of-2 SHRINCS + secp256k1).
+	pub descriptor_policy: P2mrDescriptorPolicy,
 	/// The default spend path used when building and signing transactions.
 	///
-	/// Defaults to [`P2mrSpendPath::Shrincs`].
+	/// Defaults to [`P2mrSpendPath::Hybrid`]. For [`P2mrDescriptorPolicy::Hybrid`], spends always
+	/// use [`P2mrSpendPath::Hybrid`].
 	pub default_spend_path: P2mrSpendPath,
 	/// Depth of the balanced SHRINCS stateful tree (`2^depth` stateful signatures).
 	///
@@ -145,7 +173,8 @@ pub struct P2mrWalletConfig {
 impl Default for P2mrWalletConfig {
 	fn default() -> Self {
 		Self {
-			default_spend_path: P2mrSpendPath::Shrincs,
+			descriptor_policy: P2mrDescriptorPolicy::Hybrid,
+			default_spend_path: P2mrSpendPath::Hybrid,
 			shrincs_tree_depth: DEFAULT_SHRINCS_TREE_DEPTH,
 			register_fresh_shrincs_state: false,
 		}

@@ -48,8 +48,9 @@ use vss_client::headers::VssHeaderProvider;
 use crate::chain::ChainSource;
 use crate::config::{
 	default_user_config, may_announce_channel, AnnounceError, AsyncPaymentsRole,
-	BitcoindRestClientConfig, Config, ElectrumSyncConfig, EsploraSyncConfig, P2mrWalletConfig,
-	DEFAULT_ESPLORA_SERVER_URL, DEFAULT_LOG_FILENAME, DEFAULT_LOG_LEVEL, MAX_SHRINCS_TREE_DEPTH,
+	BitcoindRestClientConfig, Config, ElectrumSyncConfig, EsploraSyncConfig, P2mrDescriptorPolicy,
+	P2mrSpendPath, P2mrWalletConfig, DEFAULT_ESPLORA_SERVER_URL, DEFAULT_LOG_FILENAME,
+	DEFAULT_LOG_LEVEL, MAX_SHRINCS_TREE_DEPTH,
 };
 use crate::connection::ConnectionManager;
 use crate::entropy::NodeEntropy;
@@ -1459,7 +1460,22 @@ fn build_with_store_internal(
 				BuildError::WalletSetupFailed
 			})?;
 
-		let (receive_desc, change_desc) = bdk_wallet::p2mr::wallet_descriptors(&account, &shrincs_pk);
+		let (receive_desc, change_desc) = match p2mr_cfg.descriptor_policy {
+			P2mrDescriptorPolicy::Hybrid => (
+				format!("mr(multi_mr(2,{}/0/*,shrincs({})))", account, shrincs_pk),
+				format!("mr(multi_mr(2,{}/1/*,shrincs({})))", account, shrincs_pk),
+			),
+			P2mrDescriptorPolicy::DualLeaf => {
+				bdk_wallet::p2mr::wallet_descriptors(&account, &shrincs_pk)
+			},
+		};
+		let initial_spend_path = match p2mr_cfg.descriptor_policy {
+			P2mrDescriptorPolicy::Hybrid => P2mrSpendPath::Hybrid,
+			P2mrDescriptorPolicy::DualLeaf => match p2mr_cfg.default_spend_path {
+				P2mrSpendPath::Hybrid => P2mrSpendPath::Shrincs,
+				other => other,
+			},
+		};
 		let mut p2mr_persister = KVStoreWalletPersister::new_with_secondary_namespace(
 			Arc::clone(&kv_store),
 			crate::io::BDK_WALLET_P2MR_SECONDARY_NAMESPACE,
@@ -1521,7 +1537,8 @@ fn build_with_store_internal(
 		let p2mr_signer = crate::wallet::WalletSigner::P2mr {
 			master_xprv: xprv,
 			shrincs_signer,
-			spend_path: p2mr_cfg.default_spend_path,
+			descriptor_policy: p2mr_cfg.descriptor_policy,
+			spend_path: initial_spend_path,
 		};
 		let p2mr_wallet = Wallet::new(
 			p2mr_bdk_wallet,
@@ -2382,15 +2399,15 @@ mod tests {
 			builder.set_network(Network::Signet);
 			builder.set_storage_dir_path(dir_a.path().to_string_lossy().into_owned());
 			builder.set_p2mr_wallet(P2mrWalletConfig {
-				default_spend_path: P2mrSpendPath::Shrincs,
 				shrincs_tree_depth: 4,
 				register_fresh_shrincs_state: true,
+				..Default::default()
 			});
 			let node =
 				builder.build_with_store(test_node_entropy(seed), Arc::clone(&kv_store_a)).unwrap();
 			let addr = node.onchain_payment().new_address().unwrap();
 			assert!(addr.to_string().starts_with("tb1z"));
-			assert_eq!(node.onchain_payment().p2mr_spend_path(), Some(P2mrSpendPath::Shrincs));
+			assert_eq!(node.onchain_payment().p2mr_spend_path(), Some(P2mrSpendPath::Hybrid));
 			assert_eq!(
 				node.onchain_payment().shrincs_key_state(),
 				Ok(Some(ShrincsKeyState::Stateful { next_counter: 0, remaining: 16 }))
@@ -2407,9 +2424,9 @@ mod tests {
 			builder.set_network(Network::Signet);
 			builder.set_storage_dir_path(dir_a.path().to_string_lossy().into_owned());
 			builder.set_p2mr_wallet(P2mrWalletConfig {
-				default_spend_path: P2mrSpendPath::Shrincs,
 				shrincs_tree_depth: 4,
 				register_fresh_shrincs_state: false,
+				..Default::default()
 			});
 			let node =
 				builder.build_with_store(test_node_entropy(seed), Arc::clone(&kv_store_a)).unwrap();
@@ -2430,9 +2447,9 @@ mod tests {
 			builder.set_network(Network::Signet);
 			builder.set_storage_dir_path(dir.path().to_string_lossy().into_owned());
 			builder.set_p2mr_wallet(P2mrWalletConfig {
-				default_spend_path: P2mrSpendPath::Shrincs,
 				shrincs_tree_depth: 4,
 				register_fresh_shrincs_state: true,
+				..Default::default()
 			});
 			let node =
 				builder.build_with_store(test_node_entropy(seed), Arc::clone(&kv_store_a)).unwrap();
@@ -2452,9 +2469,9 @@ mod tests {
 			builder.set_network(Network::Signet);
 			builder.set_storage_dir_path(dir_c.path().to_string_lossy().into_owned());
 			builder.set_p2mr_wallet(P2mrWalletConfig {
-				default_spend_path: P2mrSpendPath::Shrincs,
 				shrincs_tree_depth: 4,
 				register_fresh_shrincs_state: false,
+				..Default::default()
 			});
 			let node = builder.build_with_store(test_node_entropy(seed), kv_store_c).unwrap();
 			assert_eq!(node.onchain_payment().shrincs_public_key().as_deref(), Some(pk_hex.as_str()));
@@ -2467,7 +2484,7 @@ mod tests {
 
 	#[test]
 	fn p2mr_rejects_invalid_shrincs_tree_depth() {
-		use crate::config::{MAX_SHRINCS_TREE_DEPTH, P2mrSpendPath, P2mrWalletConfig};
+		use crate::config::{MAX_SHRINCS_TREE_DEPTH, P2mrWalletConfig};
 		use bitcoin::Network;
 
 		for bad_depth in [0, MAX_SHRINCS_TREE_DEPTH + 1] {
@@ -2477,9 +2494,9 @@ mod tests {
 			builder.set_network(Network::Signet);
 			builder.set_storage_dir_path(dir.path().to_string_lossy().into_owned());
 			builder.set_p2mr_wallet(P2mrWalletConfig {
-				default_spend_path: P2mrSpendPath::Shrincs,
 				shrincs_tree_depth: bad_depth,
 				register_fresh_shrincs_state: false,
+				..Default::default()
 			});
 			let res = builder.build(test_node_entropy([9u8; 64]));
 			assert!(matches!(res, Err(BuildError::WalletSetupFailed)));
@@ -2488,7 +2505,7 @@ mod tests {
 
 	#[test]
 	fn p2mr_dual_subwallet_generates_both_p2wpkh_and_p2mr_addresses() {
-		use crate::config::{OnchainAddressType, P2mrSpendPath, P2mrWalletConfig};
+		use crate::config::{OnchainAddressType, P2mrWalletConfig};
 		use bitcoin::Network;
 
 		// Standard BIP 84 wallet: P2wpkh works, P2mr returns WalletOperationFailed.
@@ -2520,9 +2537,9 @@ mod tests {
 			builder.set_network(Network::Signet);
 			builder.set_storage_dir_path(dir.path().to_string_lossy().into_owned());
 			builder.set_p2mr_wallet(P2mrWalletConfig {
-				default_spend_path: P2mrSpendPath::Shrincs,
 				shrincs_tree_depth: 4,
 				register_fresh_shrincs_state: true,
+				..Default::default()
 			});
 			let node = builder
 				.build_with_store(test_node_entropy([56u8; 64]), Arc::clone(&kv_store))
@@ -2546,7 +2563,7 @@ mod tests {
 	#[test]
 	#[ignore = "requires live network access to SHRINCSnet Electrum (ssl://hashcover.space:50002)"]
 	fn live_shrincsnet_electrum_sync_smoke_test() {
-		use crate::config::{OnchainAddressType, P2mrSpendPath, P2mrWalletConfig, ShrincsKeyState};
+		use crate::config::{OnchainAddressType, P2mrWalletConfig, ShrincsKeyState};
 		use bitcoin::Network;
 
 		let dir = TestTempDir::new("p2mr-shrincsnet");
@@ -2556,9 +2573,9 @@ mod tests {
 		builder.set_storage_dir_path(dir.path().to_string_lossy().into_owned());
 		builder.set_chain_source_electrum("ssl://hashcover.space:50002".to_string(), None);
 		builder.set_p2mr_wallet(P2mrWalletConfig {
-			default_spend_path: P2mrSpendPath::Shrincs,
 			shrincs_tree_depth: 4,
 			register_fresh_shrincs_state: true,
+			..Default::default()
 		});
 		let node = builder.build(test_node_entropy([11u8; 64])).unwrap();
 		node.start().unwrap();

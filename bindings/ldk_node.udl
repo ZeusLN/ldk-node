@@ -299,12 +299,19 @@ enum OnchainAddressType {
 	"P2mr",
 };
 
+enum P2mrDescriptorPolicy {
+	"Hybrid",
+	"DualLeaf",
+};
+
 enum P2mrSpendPath {
+	"Hybrid",
 	"Shrincs",
 	"Ecc",
 };
 
 dictionary P2mrWalletConfig {
+	P2mrDescriptorPolicy descriptor_policy;
 	P2mrSpendPath default_spend_path;
 	u8 shrincs_tree_depth;
 	boolean register_fresh_shrincs_state;

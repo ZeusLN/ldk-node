@@ -57,7 +57,9 @@ use persist::KVStoreWalletPersister;
 use rand::RngCore;
 use reserved::{PendingFunding, ReservedOutpoints};
 
-use crate::config::{Config, OnchainAddressType, P2mrSpendPath, ShrincsKeyState};
+use crate::config::{
+	Config, OnchainAddressType, P2mrDescriptorPolicy, P2mrSpendPath, ShrincsKeyState,
+};
 use crate::fee_estimator::{
 	ConfirmationTarget, FeeEstimator, OnchainFeeEstimator, DUST_LIMIT_SATS, P2WPKH_INPUT_WEIGHT,
 	P2WPKH_OUTPUT_WEIGHT,
@@ -167,6 +169,7 @@ pub(crate) enum WalletSigner {
 	P2mr {
 		master_xprv: Xpriv,
 		shrincs_signer: ShrincsSigner<ShrincsStateStore>,
+		descriptor_policy: P2mrDescriptorPolicy,
 		spend_path: P2mrSpendPath,
 	},
 }
@@ -312,9 +315,23 @@ impl Wallet {
 		}
 		match &mut *self.signer.lock().unwrap() {
 			WalletSigner::Bip84(_) => Err(Error::WalletOperationFailed),
-			WalletSigner::P2mr { spend_path, .. } => {
-				*spend_path = new_spend_path;
-				Ok(())
+			WalletSigner::P2mr { descriptor_policy, spend_path, .. } => match descriptor_policy {
+				P2mrDescriptorPolicy::Hybrid => {
+					if new_spend_path == P2mrSpendPath::Hybrid {
+						*spend_path = P2mrSpendPath::Hybrid;
+						Ok(())
+					} else {
+						Err(Error::WalletOperationFailed)
+					}
+				},
+				P2mrDescriptorPolicy::DualLeaf => {
+					if new_spend_path == P2mrSpendPath::Hybrid {
+						Err(Error::WalletOperationFailed)
+					} else {
+						*spend_path = new_spend_path;
+						Ok(())
+					}
+				},
 			},
 		}
 	}
@@ -385,7 +402,7 @@ impl Wallet {
 					P2mrSpendPath::Ecc => {
 						tx_builder.p2mr_ecc_spend();
 					},
-					P2mrSpendPath::Shrincs => {
+					P2mrSpendPath::Hybrid | P2mrSpendPath::Shrincs => {
 						let sig_size = shrincs_signer
 							.max_next_signature_size(expected_inputs.max(1))
 							.map_err(|e| {
@@ -429,7 +446,7 @@ impl Wallet {
 						.max_weight_to_satisfy()
 						.map_err(|_| Error::WalletOperationFailed)
 				},
-				P2mrSpendPath::Shrincs => {
+				P2mrSpendPath::Hybrid | P2mrSpendPath::Shrincs => {
 					let sig_size = shrincs_signer
 						.max_next_signature_size(expected_inputs.max(1))
 						.map_err(|e| {
@@ -497,7 +514,19 @@ impl Wallet {
 					);
 				}
 			},
-			WalletSigner::P2mr { master_xprv, shrincs_signer, spend_path } => match spend_path {
+			WalletSigner::P2mr { master_xprv, shrincs_signer, spend_path, .. } => match spend_path {
+				P2mrSpendPath::Hybrid => {
+					let mut aux = [0u8; 32];
+					rand::rng().fill_bytes(&mut aux);
+					if let Err(err) = bdk_wallet::p2mr::sign_ecc_xpriv(psbt, master_xprv, &aux) {
+						log_error!(self.logger, "Failed to sign P2MR hybrid ECC key: {}", err);
+						return Err(Error::OnchainTxSigningFailed);
+					}
+					if let Err(err) = bdk_wallet::p2mr::sign_shrincs(psbt, shrincs_signer) {
+						log_error!(self.logger, "Failed to sign P2MR hybrid SHRINCS key: {}", err);
+						return Err(Error::OnchainTxSigningFailed);
+					}
+				},
 				P2mrSpendPath::Ecc => {
 					let mut aux = [0u8; 32];
 					rand::rng().fill_bytes(&mut aux);
@@ -2924,8 +2953,9 @@ mod tests {
 
 	/// A regtest P2MR + SHRINCS wallet backed by an in-memory KVStore and an in-memory SHRINCS
 	/// state store, with no funds and a default fee estimate configured.
-	fn new_p2mr_test_wallet(
-		register_fresh: bool, default_spend_path: crate::config::P2mrSpendPath, tree_depth: u8,
+	fn new_p2mr_test_wallet_with_policy(
+		policy: crate::config::P2mrDescriptorPolicy, register_fresh: bool,
+		default_spend_path: crate::config::P2mrSpendPath, tree_depth: u8,
 	) -> (Wallet, bdk_wallet::shrincs::PublicKey, bdk_wallet::shrincs::Structure) {
 		use std::str::FromStr;
 
@@ -2933,6 +2963,7 @@ mod tests {
 			MemoryStateStore, ShrincsSigner, StateStore as _, Structure as ShrincsStructure,
 		};
 		use bitcoin::bip32::{DerivationPath, Xpriv, Xpub};
+		use crate::config::P2mrDescriptorPolicy;
 
 		let logger = Arc::new(Logger::new_log_facade());
 		let config = Arc::new(Config { network: Network::Regtest, ..Default::default() });
@@ -2954,7 +2985,15 @@ mod tests {
 		let (shrincs_sk, shrincs_pk) =
 			bdk_wallet::shrincs::scheme::keygen(&shrincs_seed, structure).unwrap();
 
-		let (ext_desc, int_desc) = bdk_wallet::p2mr::wallet_descriptors(&account, &shrincs_pk);
+		let (ext_desc, int_desc) = match policy {
+			P2mrDescriptorPolicy::Hybrid => (
+				format!("mr(multi_mr(2,{}/0/*,shrincs({})))", account, shrincs_pk),
+				format!("mr(multi_mr(2,{}/1/*,shrincs({})))", account, shrincs_pk),
+			),
+			P2mrDescriptorPolicy::DualLeaf => {
+				bdk_wallet::p2mr::wallet_descriptors(&account, &shrincs_pk)
+			},
+		};
 		let bdk_wallet = bdk_wallet::Wallet::create(ext_desc, int_desc)
 			.network(Network::Regtest)
 			.create_wallet(&mut persister)
@@ -2970,6 +3009,7 @@ mod tests {
 		let signer = super::WalletSigner::P2mr {
 			master_xprv,
 			shrincs_signer,
+			descriptor_policy: policy,
 			spend_path: default_spend_path,
 		};
 
@@ -2999,6 +3039,17 @@ mod tests {
 			logger,
 		);
 		(wallet, shrincs_pk, structure)
+	}
+
+	fn new_p2mr_test_wallet(
+		register_fresh: bool, default_spend_path: crate::config::P2mrSpendPath, tree_depth: u8,
+	) -> (Wallet, bdk_wallet::shrincs::PublicKey, bdk_wallet::shrincs::Structure) {
+		new_p2mr_test_wallet_with_policy(
+			crate::config::P2mrDescriptorPolicy::DualLeaf,
+			register_fresh,
+			default_spend_path,
+			tree_depth,
+		)
 	}
 
 	fn prevouts_for_tx(wallet: &Wallet, tx: &Transaction) -> Vec<TxOut> {
@@ -3222,5 +3273,92 @@ mod tests {
 		let change_out = tx.output.iter().find(|o| o.script_pubkey != funding_script).unwrap();
 		assert!(change_out.value.to_sat() >= 25_000);
 		assert!(bdk_wallet::p2mr::is_p2mr(&change_out.script_pubkey));
+	}
+
+	#[tokio::test]
+	async fn p2mr_hybrid_double_bagged_spends_require_both_ecc_and_shrincs() {
+		use bdk_wallet::p2mr::verify_p2mr_input;
+		use bdk_wallet::shrincs::{counter_of, SignatureKind, STATELESS_SIGNATURE_SIZE};
+		use crate::config::{P2mrDescriptorPolicy, P2mrSpendPath, ShrincsKeyState};
+
+		// 1. Stateful double-bagged hybrid wallet: single-leaf multi_mr(2, ecc, shrincs).
+		let (wallet, shrincs_pk, structure) = new_p2mr_test_wallet_with_policy(
+			P2mrDescriptorPolicy::Hybrid,
+			true,
+			P2mrSpendPath::Hybrid,
+			4,
+		);
+		assert_eq!(wallet.p2mr_spend_path(), Some(P2mrSpendPath::Hybrid));
+		// Single-leaf hybrid rejects switching to ECC-only or SHRINCS-only.
+		assert!(wallet.set_p2mr_spend_path(P2mrSpendPath::Ecc).is_err());
+		assert!(wallet.set_p2mr_spend_path(P2mrSpendPath::Shrincs).is_err());
+		assert!(wallet.set_p2mr_spend_path(P2mrSpendPath::Hybrid).is_ok());
+
+		let addr1 = wallet.get_new_address().unwrap();
+		let addr2 = wallet.get_new_address().unwrap();
+		assert_ne!(addr1, addr2);
+		assert!(addr1.to_string().starts_with("bcrt1z"));
+
+		let coin = fund_wallet(&wallet, 200_000, 1);
+		wallet
+			.send_to_address(
+				&addr2,
+				OnchainSendAmount::ExactRetainingReserve {
+					amount_sats: 50_000,
+					cur_anchor_reserve_sats: 0,
+				},
+				Some(FeeRate::from_sat_per_kwu(253)),
+				Some(vec![coin]),
+			)
+			.unwrap();
+		let tx = wallet.broadcaster.get_broadcast_queue().await.try_recv().unwrap().remove(0);
+		let prevouts = prevouts_for_tx(&wallet, &tx);
+		let spend = verify_p2mr_input(&tx, 0, &prevouts).expect("double-bagged hybrid spend verifies");
+		// Single-leaf control block is 1 byte (0xc1, depth 0), and witness has 4 items:
+		// [shrincs_sig, ecc_sig, leaf_script, control_block].
+		let witness_items: Vec<&[u8]> = tx.input[0].witness.iter().collect();
+		assert_eq!(witness_items.len(), 4);
+		assert_eq!(witness_items[1].len(), 64); // BIP 340 Schnorr signature
+		assert_eq!(witness_items[3], &[0xc1]); // single-leaf P2MR control block (no sibling leaves)
+		assert_eq!(spend.shrincs_signatures.len(), 1);
+		assert_eq!(spend.shrincs_signatures[0].0, shrincs_pk);
+		assert_eq!(counter_of(structure, spend.shrincs_signatures[0].1), Some(0));
+		assert_eq!(
+			wallet.shrincs_key_state(),
+			Ok(Some(ShrincsKeyState::Stateful { next_counter: 1, remaining: 15 }))
+		);
+
+		// 2. Restored double-bagged hybrid wallet (no local state): uses 64B ECC + 5,777B stateless SHRINCS.
+		let (restored, restored_pk, _) = new_p2mr_test_wallet_with_policy(
+			P2mrDescriptorPolicy::Hybrid,
+			false,
+			P2mrSpendPath::Hybrid,
+			4,
+		);
+		let coin_r = fund_wallet(&restored, 200_000, 1);
+		let dest_r = restored.get_new_address().unwrap();
+		restored
+			.send_to_address(
+				&dest_r,
+				OnchainSendAmount::ExactRetainingReserve {
+					amount_sats: 50_000,
+					cur_anchor_reserve_sats: 0,
+				},
+				Some(FeeRate::from_sat_per_kwu(253)),
+				Some(vec![coin_r]),
+			)
+			.unwrap();
+		let tx_r = restored.broadcaster.get_broadcast_queue().await.try_recv().unwrap().remove(0);
+		let prevouts_r = prevouts_for_tx(&restored, &tx_r);
+		let spend_r =
+			verify_p2mr_input(&tx_r, 0, &prevouts_r).expect("stateless hybrid spend verifies");
+		let witness_r: Vec<&[u8]> = tx_r.input[0].witness.iter().collect();
+		assert_eq!(witness_r.len(), 4);
+		assert_eq!(witness_r[0].len(), STATELESS_SIGNATURE_SIZE);
+		assert_eq!(witness_r[1].len(), 64);
+		assert_eq!(witness_r[3], &[0xc1]);
+		assert_eq!(spend_r.shrincs_signatures.len(), 1);
+		assert_eq!(spend_r.shrincs_signatures[0].0, restored_pk);
+		assert_eq!(spend_r.shrincs_signatures[0].1, SignatureKind::Stateless);
 	}
 }
