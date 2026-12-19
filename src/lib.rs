@@ -128,7 +128,7 @@ use config::{
 	NODE_ANN_BCAST_INTERVAL, PEER_RECONNECTION_INTERVAL, RGS_SYNC_INTERVAL,
 	STARTUP_FEE_RATE_RETRY_INITIAL_DELAY_SECS, STARTUP_FEE_RATE_RETRY_MAX_DELAY_SECS,
 };
-pub use config::{P2mrSpendPath, P2mrWalletConfig, ShrincsKeyState};
+pub use config::{OnchainAddressType, P2mrSpendPath, P2mrWalletConfig, ShrincsKeyState};
 use connection::ConnectionManager;
 pub use error::Error as NodeError;
 use error::Error;

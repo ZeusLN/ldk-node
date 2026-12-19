@@ -103,18 +103,15 @@ impl EsploraChainSource {
 		res
 	}
 
-	async fn sync_onchain_wallet_inner(&self, onchain_wallet: Arc<Wallet>) -> Result<(), Error> {
-		// If this is our first sync, do a full scan with the configured gap limit.
-		// Otherwise just do an incremental sync.
-		let incremental_sync =
-			self.node_metrics.read().unwrap().latest_onchain_wallet_sync_timestamp.is_some();
-
+	async fn sync_single_wallet(
+		&self, wallet: &Wallet, incremental_sync: bool,
+	) -> Result<(), Error> {
 		macro_rules! get_and_apply_wallet_update {
 			($sync_future: expr) => {{
 				let now = Instant::now();
 				match $sync_future.await {
 					Ok(res) => match res {
-						Ok(update) => match onchain_wallet.apply_update(update) {
+						Ok(update) => match wallet.apply_update(update) {
 							Ok(()) => {
 								log_info!(
 									self.logger,
@@ -122,20 +119,7 @@ impl EsploraChainSource {
 									if incremental_sync { "Incremental sync" } else { "Sync" },
 									now.elapsed().as_millis()
 								);
-								let unix_time_secs_opt = SystemTime::now()
-									.duration_since(UNIX_EPOCH)
-									.ok()
-									.map(|d| d.as_secs());
-									{
-										let mut locked_node_metrics = self.node_metrics.write().unwrap();
-										locked_node_metrics.latest_onchain_wallet_sync_timestamp = unix_time_secs_opt;
-										write_node_metrics(
-											&*locked_node_metrics,
-											Arc::clone(&self.kv_store),
-											Arc::clone(&self.logger)
-										)?;
-									}
-									Ok(())
+								Ok(())
 							},
 							Err(e) => Err(e),
 						},
@@ -180,18 +164,18 @@ impl EsploraChainSource {
 						Err(Error::WalletOperationTimeout)
 					},
 				}
-			}}
+			}};
 		}
 
 		if incremental_sync {
-			let sync_request = onchain_wallet.get_incremental_sync_request();
+			let sync_request = wallet.get_incremental_sync_request();
 			let wallet_sync_timeout_fut = tokio::time::timeout(
 				Duration::from_secs(BDK_WALLET_SYNC_TIMEOUT_SECS),
 				self.esplora_client.sync(sync_request, BDK_CLIENT_CONCURRENCY),
 			);
 			get_and_apply_wallet_update!(wallet_sync_timeout_fut)
 		} else {
-			let full_scan_request = onchain_wallet.get_full_scan_request();
+			let full_scan_request = wallet.get_full_scan_request();
 			let wallet_sync_timeout_fut = tokio::time::timeout(
 				Duration::from_secs(BDK_WALLET_SYNC_TIMEOUT_SECS),
 				self.esplora_client.full_scan(
@@ -202,6 +186,31 @@ impl EsploraChainSource {
 			);
 			get_and_apply_wallet_update!(wallet_sync_timeout_fut)
 		}
+	}
+
+	async fn sync_onchain_wallet_inner(&self, onchain_wallet: Arc<Wallet>) -> Result<(), Error> {
+		// If this is our first sync, do a full scan with the configured gap limit.
+		// Otherwise just do an incremental sync.
+		let incremental_sync =
+			self.node_metrics.read().unwrap().latest_onchain_wallet_sync_timestamp.is_some();
+
+		self.sync_single_wallet(&onchain_wallet, incremental_sync).await?;
+		if let Some(p2mr_wallet) = onchain_wallet.p2mr_subwallet() {
+			self.sync_single_wallet(&p2mr_wallet, incremental_sync).await?;
+		}
+
+		let unix_time_secs_opt =
+			SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs());
+		{
+			let mut locked_node_metrics = self.node_metrics.write().unwrap();
+			locked_node_metrics.latest_onchain_wallet_sync_timestamp = unix_time_secs_opt;
+			write_node_metrics(
+				&*locked_node_metrics,
+				Arc::clone(&self.kv_store),
+				Arc::clone(&self.logger),
+			)?;
+		}
+		Ok(())
 	}
 
 	pub(super) async fn sync_lightning_wallet(

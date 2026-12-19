@@ -75,6 +75,10 @@ pub(crate) const BDK_WALLET_INDEXER_PRIMARY_NAMESPACE: &str = "bdk_wallet";
 pub(crate) const BDK_WALLET_INDEXER_SECONDARY_NAMESPACE: &str = "";
 pub(crate) const BDK_WALLET_INDEXER_KEY: &str = "indexer";
 
+/// Secondary namespace used for the optional BIP 360 P2MR + SHRINCS sub-wallet so it coexists
+/// cleanly alongside the primary BIP 84 P2WPKH wallet in the same KVStore.
+pub(crate) const BDK_WALLET_P2MR_SECONDARY_NAMESPACE: &str = "p2mr";
+
 /// The closed channel information will be persisted under this prefix.
 pub(crate) const CLOSED_CHANNEL_INFO_PERSISTENCE_PRIMARY_NAMESPACE: &str = "closed_channels";
 pub(crate) const CLOSED_CHANNEL_INFO_PERSISTENCE_SECONDARY_NAMESPACE: &str = "";

@@ -11,7 +11,7 @@ use std::sync::{Arc, RwLock};
 
 use bitcoin::{Address, OutPoint, Txid};
 
-use crate::config::{Config, P2mrSpendPath, ShrincsKeyState};
+use crate::config::{Config, OnchainAddressType, P2mrSpendPath, ShrincsKeyState};
 use crate::error::Error;
 use crate::ffi::{maybe_map_fee_rate_opt, FfiFeeRate};
 use crate::logger::{log_info, LdkLogger, Logger};
@@ -58,6 +58,25 @@ impl OnchainPayment {
 	pub fn new_address(&self) -> Result<Address, Error> {
 		let funding_address = self.wallet.get_new_address()?;
 		log_info!(self.logger, "Generated new funding address: {}", funding_address);
+		Ok(funding_address)
+	}
+
+	/// Retrieve a new on-chain/funding address of the requested [`OnchainAddressType`].
+	///
+	/// Requesting [`OnchainAddressType::P2mr`] requires [`Builder::set_p2mr_wallet`] to have been
+	/// configured; otherwise returns [`Error::WalletOperationFailed`].
+	///
+	/// [`Builder::set_p2mr_wallet`]: crate::Builder::set_p2mr_wallet
+	pub fn new_address_with_type(
+		&self, address_type: OnchainAddressType,
+	) -> Result<Address, Error> {
+		let funding_address = self.wallet.get_new_address_with_type(address_type)?;
+		log_info!(
+			self.logger,
+			"Generated new {:?} funding address: {}",
+			address_type,
+			funding_address
+		);
 		Ok(funding_address)
 	}
 

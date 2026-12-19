@@ -118,6 +118,36 @@ impl ElectrumChainSource {
 		res
 	}
 
+	async fn sync_single_wallet(
+		&self, electrum_client: &Arc<ElectrumRuntimeClient>, wallet: &Wallet,
+		incremental_sync: bool,
+	) -> Result<(), Error> {
+		let cached_txs = wallet.get_cached_txs();
+		let now = Instant::now();
+		let update_res: Result<BdkUpdate, Error> = if incremental_sync {
+			let incremental_sync_request = wallet.get_incremental_sync_request();
+			electrum_client
+				.get_incremental_sync_wallet_update(incremental_sync_request, cached_txs)
+				.await
+				.map(|u| u.into())
+		} else {
+			let full_scan_request = wallet.get_full_scan_request();
+			electrum_client
+				.get_full_scan_wallet_update(full_scan_request, cached_txs)
+				.await
+				.map(|u| u.into())
+		};
+		let update = update_res?;
+		wallet.apply_update(update)?;
+		log_info!(
+			self.logger,
+			"{} of on-chain wallet finished in {}ms.",
+			if incremental_sync { "Incremental sync" } else { "Sync" },
+			now.elapsed().as_millis()
+		);
+		Ok(())
+	}
+
 	async fn sync_onchain_wallet_inner(&self, onchain_wallet: Arc<Wallet>) -> Result<(), Error> {
 		let electrum_client: Arc<ElectrumRuntimeClient> =
 			if let Some(client) = self.electrum_runtime_status.read().unwrap().client().as_ref() {
@@ -134,55 +164,23 @@ impl ElectrumChainSource {
 		let incremental_sync =
 			self.node_metrics.read().unwrap().latest_onchain_wallet_sync_timestamp.is_some();
 
-		let apply_wallet_update =
-			|update_res: Result<BdkUpdate, Error>, now: Instant| match update_res {
-				Ok(update) => match onchain_wallet.apply_update(update) {
-					Ok(()) => {
-						log_info!(
-							self.logger,
-							"{} of on-chain wallet finished in {}ms.",
-							if incremental_sync { "Incremental sync" } else { "Sync" },
-							now.elapsed().as_millis()
-						);
-						let unix_time_secs_opt =
-							SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs());
-						{
-							let mut locked_node_metrics = self.node_metrics.write().unwrap();
-							locked_node_metrics.latest_onchain_wallet_sync_timestamp =
-								unix_time_secs_opt;
-							write_node_metrics(
-								&*locked_node_metrics,
-								Arc::clone(&self.kv_store),
-								Arc::clone(&self.logger),
-							)?;
-						}
-						Ok(())
-					},
-					Err(e) => Err(e),
-				},
-				Err(e) => Err(e),
-			};
+		self.sync_single_wallet(&electrum_client, &onchain_wallet, incremental_sync).await?;
+		if let Some(p2mr_wallet) = onchain_wallet.p2mr_subwallet() {
+			self.sync_single_wallet(&electrum_client, &p2mr_wallet, incremental_sync).await?;
+		}
 
-		let cached_txs = onchain_wallet.get_cached_txs();
-
-		let res = if incremental_sync {
-			let incremental_sync_request = onchain_wallet.get_incremental_sync_request();
-			let incremental_sync_fut = electrum_client
-				.get_incremental_sync_wallet_update(incremental_sync_request, cached_txs);
-
-			let now = Instant::now();
-			let update_res = incremental_sync_fut.await.map(|u| u.into());
-			apply_wallet_update(update_res, now)
-		} else {
-			let full_scan_request = onchain_wallet.get_full_scan_request();
-			let full_scan_fut =
-				electrum_client.get_full_scan_wallet_update(full_scan_request, cached_txs);
-			let now = Instant::now();
-			let update_res = full_scan_fut.await.map(|u| u.into());
-			apply_wallet_update(update_res, now)
-		};
-
-		res
+		let unix_time_secs_opt =
+			SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs());
+		{
+			let mut locked_node_metrics = self.node_metrics.write().unwrap();
+			locked_node_metrics.latest_onchain_wallet_sync_timestamp = unix_time_secs_opt;
+			write_node_metrics(
+				&*locked_node_metrics,
+				Arc::clone(&self.kv_store),
+				Arc::clone(&self.logger),
+			)?;
+		}
+		Ok(())
 	}
 
 	pub(crate) async fn sync_lightning_wallet(

@@ -630,6 +630,20 @@ pub enum AsyncPaymentsRole {
 	Server,
 }
 
+/// On-chain receive address type supported by [`OnchainPayment::new_address_with_type`].
+///
+/// [`OnchainPayment::new_address_with_type`]: crate::payment::OnchainPayment::new_address_with_type
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnchainAddressType {
+	/// Native SegWit v0 Pay-to-Witness-Public-Key-Hash (BIP 84, `bc1q` / `tb1q` / `bcrt1q`).
+	P2wpkh,
+	/// Post-quantum SegWit v2 Pay-to-Merkle-Root (BIP 360 + SHRINCS, `bc1z` / `tb1z` / `bcrt1z`).
+	/// Requires [`Builder::set_p2mr_wallet`] to be configured.
+	///
+	/// [`Builder::set_p2mr_wallet`]: crate::Builder::set_p2mr_wallet
+	P2mr,
+}
+
 #[cfg(test)]
 mod tests {
 	use std::str::FromStr;

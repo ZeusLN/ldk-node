@@ -57,7 +57,7 @@ use persist::KVStoreWalletPersister;
 use rand::RngCore;
 use reserved::{PendingFunding, ReservedOutpoints};
 
-use crate::config::{Config, P2mrSpendPath, ShrincsKeyState};
+use crate::config::{Config, OnchainAddressType, P2mrSpendPath, ShrincsKeyState};
 use crate::fee_estimator::{
 	ConfirmationTarget, FeeEstimator, OnchainFeeEstimator, DUST_LIMIT_SATS, P2WPKH_INPUT_WEIGHT,
 	P2WPKH_OUTPUT_WEIGHT,
@@ -68,6 +68,7 @@ use crate::payment::{PaymentDetails, PaymentDirection, PaymentStatus};
 use crate::types::{Broadcaster, PaymentStore};
 use crate::{Error, FundingAmount};
 
+#[derive(Clone, Copy)]
 pub(crate) enum OnchainSendAmount {
 	ExactRetainingReserve { amount_sats: u64, cur_anchor_reserve_sats: u64 },
 	AllRetainingReserve { cur_anchor_reserve_sats: u64 },
@@ -175,6 +176,9 @@ pub(crate) struct Wallet {
 	inner: Mutex<PersistedWallet<KVStoreWalletPersister>>,
 	signer: Mutex<WalletSigner>,
 	persister: Mutex<KVStoreWalletPersister>,
+	// Optional secondary BIP 360 P2MR + SHRINCS sub-wallet persisted under its own KVStore
+	// namespace so one node can generate and spend both P2WPKH and P2MR addresses.
+	p2mr_subwallet: Option<Arc<Wallet>>,
 	broadcaster: Arc<Broadcaster>,
 	fee_estimator: Arc<OnchainFeeEstimator>,
 	payment_store: Arc<PaymentStore>,
@@ -270,6 +274,7 @@ impl Wallet {
 			inner,
 			signer,
 			persister,
+			p2mr_subwallet: None,
 			broadcaster,
 			fee_estimator,
 			payment_store,
@@ -279,7 +284,22 @@ impl Wallet {
 		}
 	}
 
+	pub(crate) fn set_p2mr_subwallet(&mut self, subwallet: Arc<Wallet>) {
+		self.p2mr_subwallet = Some(subwallet);
+	}
+
+	pub(crate) fn p2mr_subwallet(&self) -> Option<Arc<Wallet>> {
+		self.p2mr_subwallet.as_ref().map(Arc::clone)
+	}
+
+	fn owns_outpoint(&self, outpoint: OutPoint) -> bool {
+		self.inner.lock().unwrap().get_utxo(outpoint).is_some()
+	}
+
 	pub(crate) fn p2mr_spend_path(&self) -> Option<P2mrSpendPath> {
+		if let Some(p2mr) = &self.p2mr_subwallet {
+			return p2mr.p2mr_spend_path();
+		}
 		match &*self.signer.lock().unwrap() {
 			WalletSigner::Bip84(_) => None,
 			WalletSigner::P2mr { spend_path, .. } => Some(*spend_path),
@@ -287,6 +307,9 @@ impl Wallet {
 	}
 
 	pub(crate) fn set_p2mr_spend_path(&self, new_spend_path: P2mrSpendPath) -> Result<(), Error> {
+		if let Some(p2mr) = &self.p2mr_subwallet {
+			return p2mr.set_p2mr_spend_path(new_spend_path);
+		}
 		match &mut *self.signer.lock().unwrap() {
 			WalletSigner::Bip84(_) => Err(Error::WalletOperationFailed),
 			WalletSigner::P2mr { spend_path, .. } => {
@@ -297,6 +320,9 @@ impl Wallet {
 	}
 
 	pub(crate) fn shrincs_public_key(&self) -> Option<String> {
+		if let Some(p2mr) = &self.p2mr_subwallet {
+			return p2mr.shrincs_public_key();
+		}
 		match &*self.signer.lock().unwrap() {
 			WalletSigner::Bip84(_) => None,
 			WalletSigner::P2mr { shrincs_signer, .. } => {
@@ -306,6 +332,9 @@ impl Wallet {
 	}
 
 	pub(crate) fn shrincs_key_state(&self) -> Result<Option<ShrincsKeyState>, Error> {
+		if let Some(p2mr) = &self.p2mr_subwallet {
+			return p2mr.shrincs_key_state();
+		}
 		match &*self.signer.lock().unwrap() {
 			WalletSigner::Bip84(_) => Ok(None),
 			WalletSigner::P2mr { shrincs_signer, .. } => {
@@ -509,13 +538,18 @@ impl Wallet {
 	}
 
 	pub(crate) fn get_unconfirmed_txids(&self) -> Vec<Txid> {
-		self.inner
+		let mut txids: Vec<Txid> = self
+			.inner
 			.lock()
 			.unwrap()
 			.transactions()
 			.filter(|t| t.chain_position.is_unconfirmed())
 			.map(|t| t.tx_node.txid)
-			.collect()
+			.collect();
+		if let Some(p2mr) = &self.p2mr_subwallet {
+			txids.extend(p2mr.get_unconfirmed_txids());
+		}
+		txids
 	}
 
 	pub(crate) fn current_best_block(&self) -> BestBlock {
@@ -550,6 +584,9 @@ impl Wallet {
 	pub(crate) fn apply_mempool_txs(
 		&self, unconfirmed_txs: Vec<(Transaction, u64)>, evicted_txids: Vec<(Txid, u64)>,
 	) -> Result<(), Error> {
+		if let Some(p2mr) = &self.p2mr_subwallet {
+			p2mr.apply_mempool_txs(unconfirmed_txs.clone(), evicted_txids.clone())?;
+		}
 		let mut locked_wallet = self.inner.lock().unwrap();
 		locked_wallet.apply_unconfirmed_txs(unconfirmed_txs);
 		locked_wallet.apply_evicted_txs(evicted_txids);
@@ -681,6 +718,9 @@ impl Wallet {
 	/// `user_channel_id`: the channel won't be funded, or LDK didn't take the transaction.
 	pub(crate) fn release_funding(&self, user_channel_id: u128) {
 		self.reserved_outpoints.lock().unwrap().release_funding(user_channel_id);
+		if let Some(p2mr) = &self.p2mr_subwallet {
+			p2mr.release_funding(user_channel_id);
+		}
 	}
 
 	/// Releases the outputs reserved for the funding transaction of the channel with
@@ -690,6 +730,9 @@ impl Wallet {
 	/// seen it yet. If it wasn't, LDK discards it, see [`Self::release_discarded_funding`].
 	pub(crate) fn release_pending_funding(&self, user_channel_id: u128) {
 		self.reserved_outpoints.lock().unwrap().release_pending_funding(user_channel_id);
+		if let Some(p2mr) = &self.p2mr_subwallet {
+			p2mr.release_pending_funding(user_channel_id);
+		}
 	}
 
 	/// Releases the inputs of our funding transaction with `funding_txid`, which LDK discarded as
@@ -700,6 +743,9 @@ impl Wallet {
 	/// them spent.
 	pub(crate) fn release_discarded_funding(&self, funding_txid: Txid) {
 		self.reserved_outpoints.lock().unwrap().release_built_funding(funding_txid);
+		if let Some(p2mr) = &self.p2mr_subwallet {
+			p2mr.release_discarded_funding(funding_txid);
+		}
 	}
 
 	/// Builds the funding transaction of the channel with `user_channel_id` from exactly the
@@ -714,6 +760,28 @@ impl Wallet {
 	pub(crate) fn create_funding_transaction(
 		&self, output_script: ScriptBuf, amount: Amount, user_channel_id: u128, locktime: LockTime,
 	) -> Result<Transaction, Error> {
+		if let Some(p2mr) = &self.p2mr_subwallet {
+			if p2mr.reserved_outpoints.lock().unwrap().has_pending_funding(user_channel_id) {
+				return p2mr.create_funding_transaction(
+					output_script,
+					amount,
+					user_channel_id,
+					locktime,
+				);
+			}
+			if !self.reserved_outpoints.lock().unwrap().has_pending_funding(user_channel_id) {
+				match p2mr.create_funding_transaction(
+					output_script.clone(),
+					amount,
+					user_channel_id,
+					locktime,
+				) {
+					Ok(tx) => return Ok(tx),
+					Err(Error::InsufficientFunds) => {},
+					Err(e) => return Err(e),
+				}
+			}
+		}
 		let mut locked_wallet = self.inner.lock().unwrap();
 		// From here until the transaction's inputs are reserved below, the wallet lock keeps
 		// anything else from selecting them.
@@ -891,11 +959,70 @@ impl Wallet {
 		&self, user_channel_id: u128, amount: FundingAmount, cur_anchor_reserve_sats: u64,
 		new_channel_reserve_sats: u64, utxos: Option<&[OutPoint]>,
 	) -> Result<u64, Error> {
+		if let Some(p2mr) = &self.p2mr_subwallet {
+			let fee_rate = self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
+			let primary_rest_sats = self.get_funds_for_anchor_reserve_sats_self(fee_rate);
+			let p2mr_rest_sats = p2mr.get_funds_for_anchor_reserve_sats_self(fee_rate);
+			let total_reserve = cur_anchor_reserve_sats.saturating_add(new_channel_reserve_sats);
+
+			if let Some(selected) = utxos {
+				let any_p2mr = selected.iter().any(|o| p2mr.owns_outpoint(*o));
+				let all_p2mr = !selected.is_empty() && selected.iter().all(|o| p2mr.owns_outpoint(*o));
+				if all_p2mr {
+					let p2mr_reserve = total_reserve.saturating_sub(primary_rest_sats);
+					return p2mr.check_funds_for_new_channel(
+						user_channel_id,
+						amount,
+						p2mr_reserve,
+						0,
+						utxos,
+					);
+				} else if any_p2mr {
+					return Err(Error::OnchainTxCreationFailed);
+				} else {
+					let primary_reserve = total_reserve.saturating_sub(p2mr_rest_sats);
+					return self.check_funds_for_new_channel_self(
+						user_channel_id,
+						amount,
+						primary_reserve,
+						utxos,
+					);
+				}
+			}
+
+			let p2mr_reserve = total_reserve.saturating_sub(primary_rest_sats);
+			match p2mr.check_funds_for_new_channel(user_channel_id, amount, p2mr_reserve, 0, None) {
+				Ok(funded) => return Ok(funded),
+				Err(Error::InsufficientFunds) => {
+					let primary_reserve = total_reserve.saturating_sub(p2mr_rest_sats);
+					return self.check_funds_for_new_channel_self(
+						user_channel_id,
+						amount,
+						primary_reserve,
+						None,
+					);
+				},
+				Err(e) => return Err(e),
+			}
+		}
+
+		let total_anchor_reserve_sats =
+			cur_anchor_reserve_sats.saturating_add(new_channel_reserve_sats);
+		self.check_funds_for_new_channel_self(
+			user_channel_id,
+			amount,
+			total_anchor_reserve_sats,
+			utxos,
+		)
+	}
+
+	fn check_funds_for_new_channel_self(
+		&self, user_channel_id: u128, amount: FundingAmount, total_anchor_reserve_sats: u64,
+		utxos: Option<&[OutPoint]>,
+	) -> Result<u64, Error> {
 		// The funds are checked at this fee rate, and the funding transaction is built at it once
 		// the channel is negotiated.
 		let fee_rate = self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
-		let total_anchor_reserve_sats =
-			cur_anchor_reserve_sats.saturating_add(new_channel_reserve_sats);
 
 		let mut locked_wallet = self.inner.lock().unwrap();
 		let funds = self.read_funds(&locked_wallet);
@@ -1129,7 +1256,7 @@ impl Wallet {
 		})
 	}
 
-	pub(crate) fn get_new_address(&self) -> Result<bitcoin::Address, Error> {
+	fn get_new_primary_address(&self) -> Result<bitcoin::Address, Error> {
 		let mut locked_wallet = self.inner.lock().unwrap();
 		let mut locked_persister = self.persister.lock().unwrap();
 
@@ -1141,7 +1268,39 @@ impl Wallet {
 		Ok(address_info.address)
 	}
 
+	pub(crate) fn get_new_address(&self) -> Result<bitcoin::Address, Error> {
+		if let Some(p2mr) = &self.p2mr_subwallet {
+			return p2mr.get_new_primary_address();
+		}
+		self.get_new_primary_address()
+	}
+
+	pub(crate) fn get_new_address_with_type(
+		&self, address_type: OnchainAddressType,
+	) -> Result<bitcoin::Address, Error> {
+		match address_type {
+			OnchainAddressType::P2wpkh => {
+				if self.is_p2mr_wallet() {
+					return Err(Error::WalletOperationFailed);
+				}
+				self.get_new_primary_address()
+			},
+			OnchainAddressType::P2mr => {
+				if let Some(p2mr) = &self.p2mr_subwallet {
+					p2mr.get_new_primary_address()
+				} else if self.is_p2mr_wallet() {
+					self.get_new_primary_address()
+				} else {
+					Err(Error::WalletOperationFailed)
+				}
+			},
+		}
+	}
+
 	pub(crate) fn get_new_internal_address(&self) -> Result<bitcoin::Address, Error> {
+		if let Some(p2mr) = &self.p2mr_subwallet {
+			return p2mr.get_new_internal_address();
+		}
 		let mut locked_wallet = self.inner.lock().unwrap();
 		let mut locked_persister = self.persister.lock().unwrap();
 
@@ -1154,6 +1313,9 @@ impl Wallet {
 	}
 
 	pub(crate) fn cancel_tx(&self, tx: &Transaction) -> Result<(), Error> {
+		if let Some(p2mr) = &self.p2mr_subwallet {
+			p2mr.cancel_tx(tx)?;
+		}
 		let mut locked_wallet = self.inner.lock().unwrap();
 		let mut locked_persister = self.persister.lock().unwrap();
 
@@ -1172,9 +1334,7 @@ impl Wallet {
 		Ok(())
 	}
 
-	pub(crate) fn get_balances(
-		&self, total_anchor_channels_reserve_sats: u64,
-	) -> Result<(u64, u64), Error> {
+	fn read_balance_totals_self(&self) -> (u64, u64) {
 		let locked_wallet = self.inner.lock().unwrap();
 		let funds = self.read_funds(&locked_wallet);
 
@@ -1188,7 +1348,26 @@ impl Wallet {
 			);
 		}
 
-		Ok((funds.total_sats, funds.spendable_sats(total_anchor_channels_reserve_sats)))
+		(funds.total_sats, funds.trusted_spendable_sats)
+	}
+
+	pub(crate) fn get_balances(
+		&self, total_anchor_channels_reserve_sats: u64,
+	) -> Result<(u64, u64), Error> {
+		let (mut total_sats, mut trusted_spendable_sats) = self.read_balance_totals_self();
+		if let Some(p2mr) = &self.p2mr_subwallet {
+			let (p2mr_total, p2mr_trusted) = p2mr.read_balance_totals_self();
+			total_sats = total_sats.saturating_add(p2mr_total);
+			trusted_spendable_sats = trusted_spendable_sats.saturating_add(p2mr_trusted);
+		}
+		Ok((total_sats, trusted_spendable_sats.saturating_sub(total_anchor_channels_reserve_sats)))
+	}
+
+	fn get_funds_for_anchor_reserve_sats_self(&self, fee_rate: FeeRate) -> u64 {
+		let locked_wallet = self.inner.lock().unwrap();
+		let funds = self.read_funds(&locked_wallet);
+		let input_weight = self.wallet_input_weight_wu(&locked_wallet, funds.unspent.len());
+		funds_around_utxos_with_weight(&funds, &[], fee_rate, input_weight).rest_sats
 	}
 
 	/// Returns what we hold toward the anchor reserve of another channel, beyond
@@ -1199,30 +1378,34 @@ impl Wallet {
 	/// couldn't pay for a fee-bump at that fee rate.
 	pub(crate) fn get_funds_for_anchor_reserve_sats(&self, cur_anchor_reserve_sats: u64) -> u64 {
 		let fee_rate = self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
-		let locked_wallet = self.inner.lock().unwrap();
-		let funds = self.read_funds(&locked_wallet);
-		let input_weight = self.wallet_input_weight_wu(&locked_wallet, funds.unspent.len());
-		funds_around_utxos_with_weight(&funds, &[], fee_rate, input_weight)
-			.rest_sats
-			.saturating_sub(cur_anchor_reserve_sats)
+		let mut rest_sats = self.get_funds_for_anchor_reserve_sats_self(fee_rate);
+		if let Some(p2mr) = &self.p2mr_subwallet {
+			rest_sats = rest_sats.saturating_add(p2mr.get_funds_for_anchor_reserve_sats_self(fee_rate));
+		}
+		rest_sats.saturating_sub(cur_anchor_reserve_sats)
 	}
 
 	pub(crate) fn list_utxos(&self) -> Result<Vec<crate::WalletUtxo>, Error> {
-		let locked_wallet = self.inner.lock().unwrap();
-		let network = self.config.network;
 		let mut result = Vec::new();
+		{
+			let locked_wallet = self.inner.lock().unwrap();
+			let network = self.config.network;
 
-		for utxo in locked_wallet.list_unspent() {
-			let address = bitcoin::Address::from_script(&utxo.txout.script_pubkey, network)
-				.map(|a| a.to_string())
-				.unwrap_or_default();
-			result.push(crate::WalletUtxo {
-				txid: utxo.outpoint.txid.to_string(),
-				vout: utxo.outpoint.vout,
-				value_sats: utxo.txout.value.to_sat(),
-				address,
-				is_spent: utxo.is_spent,
-			});
+			for utxo in locked_wallet.list_unspent() {
+				let address = bitcoin::Address::from_script(&utxo.txout.script_pubkey, network)
+					.map(|a| a.to_string())
+					.unwrap_or_default();
+				result.push(crate::WalletUtxo {
+					txid: utxo.outpoint.txid.to_string(),
+					vout: utxo.outpoint.vout,
+					value_sats: utxo.txout.value.to_sat(),
+					address,
+					is_spent: utxo.is_spent,
+				});
+			}
+		}
+		if let Some(p2mr) = &self.p2mr_subwallet {
+			result.extend(p2mr.list_utxos()?);
 		}
 
 		Ok(result)
@@ -1240,6 +1423,23 @@ impl Wallet {
 		&self, address: &bitcoin::Address, send_amount: OnchainSendAmount,
 		fee_rate: Option<FeeRate>, utxos: Option<Vec<OutPoint>>,
 	) -> Result<Txid, Error> {
+		if let Some(p2mr) = &self.p2mr_subwallet {
+			if let Some(ref selected) = utxos {
+				let any_p2mr = selected.iter().any(|o| p2mr.owns_outpoint(*o));
+				let all_p2mr = !selected.is_empty() && selected.iter().all(|o| p2mr.owns_outpoint(*o));
+				if all_p2mr {
+					return p2mr.send_to_address(address, send_amount, fee_rate, utxos);
+				} else if any_p2mr {
+					return Err(Error::OnchainTxCreationFailed);
+				}
+			} else {
+				match p2mr.send_to_address(address, send_amount, fee_rate, None) {
+					Ok(txid) => return Ok(txid),
+					Err(Error::InsufficientFunds) => {},
+					Err(e) => return Err(e),
+				}
+			}
+		}
 		self.parse_and_validate_address(&address)?;
 
 		// Use the set fee_rate or default to fee estimation.
@@ -1589,9 +1789,15 @@ impl Wallet {
 	}
 
 	fn list_confirmed_utxos_inner(&self) -> Result<Vec<Utxo>, ()> {
-		let locked_wallet = self.inner.lock().unwrap();
-		let funds = self.read_funds(&locked_wallet);
-		self.confirmed_utxos(&locked_wallet, &funds)
+		let mut utxos = {
+			let locked_wallet = self.inner.lock().unwrap();
+			let funds = self.read_funds(&locked_wallet);
+			self.confirmed_utxos(&locked_wallet, &funds)?
+		};
+		if let Some(p2mr) = &self.p2mr_subwallet {
+			utxos.extend(p2mr.list_confirmed_utxos_inner()?);
+		}
+		Ok(utxos)
 	}
 
 	/// Returns our confirmed outputs among `funds` for LDK to spend, such as to fee-bump an
@@ -1712,6 +1918,9 @@ impl Wallet {
 
 	#[allow(deprecated)]
 	fn get_change_script_inner(&self) -> Result<ScriptBuf, ()> {
+		if let Some(p2mr) = &self.p2mr_subwallet {
+			return p2mr.get_change_script_inner();
+		}
 		let mut locked_wallet = self.inner.lock().unwrap();
 		let mut locked_persister = self.persister.lock().unwrap();
 
@@ -1725,26 +1934,46 @@ impl Wallet {
 
 	#[allow(deprecated)]
 	pub(crate) fn sign_owned_inputs(&self, unsigned_tx: Transaction) -> Result<Transaction, ()> {
-		let locked_wallet = self.inner.lock().unwrap();
-
 		let mut psbt = Psbt::from_unsigned_tx(unsigned_tx).map_err(|e| {
 			log_error!(self.logger, "Failed to construct PSBT: {}", e);
 		})?;
-		for (i, txin) in psbt.unsigned_tx.input.iter().enumerate() {
-			if let Some(utxo) = locked_wallet.get_utxo(txin.previous_output) {
-				debug_assert!(!utxo.is_spent);
-				psbt.inputs[i] = locked_wallet.get_psbt_input(utxo, None, true).map_err(|e| {
-					log_error!(self.logger, "Failed to construct PSBT input: {}", e);
+		{
+			let locked_wallet = self.inner.lock().unwrap();
+			for (i, txin) in psbt.unsigned_tx.input.iter().enumerate() {
+				if let Some(utxo) = locked_wallet.get_utxo(txin.previous_output) {
+					debug_assert!(!utxo.is_spent);
+					psbt.inputs[i] =
+						locked_wallet.get_psbt_input(utxo, None, true).map_err(|e| {
+							log_error!(self.logger, "Failed to construct PSBT input: {}", e);
+						})?;
+				}
+			}
+
+			let _finalized =
+				self.sign_and_finalize_psbt(&locked_wallet, &mut psbt, false).map_err(|e| {
+					log_error!(self.logger, "Failed to sign owned inputs: {:?}", e);
 				})?;
+		}
+		if let Some(p2mr) = &self.p2mr_subwallet {
+			let locked_p2mr = p2mr.inner.lock().unwrap();
+			let mut has_p2mr_inputs = false;
+			for (i, txin) in psbt.unsigned_tx.input.iter().enumerate() {
+				if let Some(utxo) = locked_p2mr.get_utxo(txin.previous_output) {
+					debug_assert!(!utxo.is_spent);
+					psbt.inputs[i] =
+						locked_p2mr.get_psbt_input(utxo, None, true).map_err(|e| {
+							log_error!(self.logger, "Failed to construct P2MR PSBT input: {}", e);
+						})?;
+					has_p2mr_inputs = true;
+				}
+			}
+			if has_p2mr_inputs {
+				let _finalized =
+					p2mr.sign_and_finalize_psbt(&locked_p2mr, &mut psbt, false).map_err(|e| {
+						log_error!(self.logger, "Failed to sign owned P2MR inputs: {:?}", e);
+					})?;
 			}
 		}
-
-		let finalized = self.sign_and_finalize_psbt(&locked_wallet, &mut psbt, false).map_err(
-			|e| {
-				log_error!(self.logger, "Failed to sign owned inputs: {:?}", e);
-			},
-		)?;
-		debug_assert!(!finalized);
 
 		match psbt.extract_tx() {
 			Ok(tx) => Ok(tx),
@@ -1758,16 +1987,36 @@ impl Wallet {
 
 	#[allow(deprecated)]
 	fn sign_psbt_inner(&self, mut psbt: Psbt) -> Result<Transaction, ()> {
-		let locked_wallet = self.inner.lock().unwrap();
+		{
+			let locked_wallet = self.inner.lock().unwrap();
 
-		// BDK will fail to finalize for all LDK-provided inputs of the PSBT. Unfortunately we
-		// can't check more fine grained if it succeeded for all the other inputs here, so we just
-		// ignore the returned `finalized` bool.
-		let _finalized = self.sign_and_finalize_psbt(&locked_wallet, &mut psbt, false).map_err(
-			|e| {
-				log_error!(self.logger, "Failed to sign transaction: {:?}", e);
-			},
-		)?;
+			// BDK will fail to finalize for all LDK-provided inputs of the PSBT. Unfortunately we
+			// can't check more fine grained if it succeeded for all the other inputs here, so we
+			// just ignore the returned `finalized` bool.
+			let _finalized =
+				self.sign_and_finalize_psbt(&locked_wallet, &mut psbt, false).map_err(|e| {
+					log_error!(self.logger, "Failed to sign transaction: {:?}", e);
+				})?;
+		}
+		if let Some(p2mr) = &self.p2mr_subwallet {
+			let locked_p2mr = p2mr.inner.lock().unwrap();
+			let mut has_p2mr_inputs = false;
+			for (i, txin) in psbt.unsigned_tx.input.iter().enumerate() {
+				if let Some(utxo) = locked_p2mr.get_utxo(txin.previous_output) {
+					psbt.inputs[i] =
+						locked_p2mr.get_psbt_input(utxo, None, true).map_err(|e| {
+							log_error!(self.logger, "Failed to populate P2MR PSBT input: {}", e);
+						})?;
+					has_p2mr_inputs = true;
+				}
+			}
+			if has_p2mr_inputs {
+				let _finalized =
+					p2mr.sign_and_finalize_psbt(&locked_p2mr, &mut psbt, false).map_err(|e| {
+						log_error!(self.logger, "Failed to sign P2MR transaction: {:?}", e);
+					})?;
+			}
+		}
 
 		let tx = psbt.extract_tx().map_err(|e| {
 			log_error!(self.logger, "Failed to extract transaction: {}", e);
@@ -1790,6 +2039,9 @@ impl Listen for Wallet {
 	}
 
 	fn block_connected(&self, block: &bitcoin::Block, height: u32) {
+		if let Some(p2mr) = &self.p2mr_subwallet {
+			p2mr.block_connected(block, height);
+		}
 		let mut locked_wallet = self.inner.lock().unwrap();
 
 		let pre_checkpoint = locked_wallet.latest_checkpoint();

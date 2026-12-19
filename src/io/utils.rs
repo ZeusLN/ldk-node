@@ -461,13 +461,18 @@ macro_rules! impl_read_write_change_set_type {
 		$key:expr
 	) => {
 		pub(crate) fn $read_name<L: Deref>(
-			kv_store: Arc<DynStore>, logger: L,
+			kv_store: Arc<DynStore>, secondary_namespace: &str, logger: L,
 		) -> Result<Option<$change_set_type>, std::io::Error>
 		where
 			L::Target: LdkLogger,
 		{
+			let resolved_secondary = if secondary_namespace.is_empty() {
+				$secondary_namespace
+			} else {
+				secondary_namespace
+			};
 			let bytes =
-				match KVStoreSync::read(&*kv_store, $primary_namespace, $secondary_namespace, $key)
+				match KVStoreSync::read(&*kv_store, $primary_namespace, resolved_secondary, $key)
 				{
 					Ok(bytes) => bytes,
 					Err(e) => {
@@ -478,7 +483,7 @@ macro_rules! impl_read_write_change_set_type {
 								logger,
 								"Reading data from key {}/{}/{} failed due to: {}",
 								$primary_namespace,
-								$secondary_namespace,
+								resolved_secondary,
 								$key,
 								e
 							);
@@ -503,19 +508,24 @@ macro_rules! impl_read_write_change_set_type {
 		}
 
 		pub(crate) fn $write_name<L: Deref>(
-			value: &$change_set_type, kv_store: Arc<DynStore>, logger: L,
+			value: &$change_set_type, kv_store: Arc<DynStore>, secondary_namespace: &str, logger: L,
 		) -> Result<(), std::io::Error>
 		where
 			L::Target: LdkLogger,
 		{
+			let resolved_secondary = if secondary_namespace.is_empty() {
+				$secondary_namespace
+			} else {
+				secondary_namespace
+			};
 			let data = ChangeSetSerWrapper(value).encode();
-			KVStoreSync::write(&*kv_store, $primary_namespace, $secondary_namespace, $key, data)
+			KVStoreSync::write(&*kv_store, $primary_namespace, resolved_secondary, $key, data)
 				.map_err(|e| {
 					log_error!(
 						logger,
 						"Writing data to key {}/{}/{} failed due to: {}",
 						$primary_namespace,
-						$secondary_namespace,
+						resolved_secondary,
 						$key,
 						e
 					);
@@ -581,13 +591,13 @@ impl_read_write_change_set_type!(
 
 // Reads the full BdkWalletChangeSet or returns default fields
 pub(crate) fn read_bdk_wallet_change_set(
-	kv_store: Arc<DynStore>, logger: Arc<Logger>,
+	kv_store: Arc<DynStore>, secondary_namespace: &str, logger: Arc<Logger>,
 ) -> Result<Option<BdkWalletChangeSet>, std::io::Error> {
 	let mut change_set = BdkWalletChangeSet::default();
 
 	// We require a descriptor and return `None` to signal creation of a new wallet otherwise.
 	if let Some(descriptor) =
-		read_bdk_wallet_descriptor(Arc::clone(&kv_store), Arc::clone(&logger))?
+		read_bdk_wallet_descriptor(Arc::clone(&kv_store), secondary_namespace, Arc::clone(&logger))?
 	{
 		change_set.descriptor = Some(descriptor);
 	} else {
@@ -595,26 +605,30 @@ pub(crate) fn read_bdk_wallet_change_set(
 	}
 
 	// We require a change_descriptor and return `None` to signal creation of a new wallet otherwise.
-	if let Some(change_descriptor) =
-		read_bdk_wallet_change_descriptor(Arc::clone(&kv_store), Arc::clone(&logger))?
-	{
+	if let Some(change_descriptor) = read_bdk_wallet_change_descriptor(
+		Arc::clone(&kv_store),
+		secondary_namespace,
+		Arc::clone(&logger),
+	)? {
 		change_set.change_descriptor = Some(change_descriptor);
 	} else {
 		return Ok(None);
 	}
 
 	// We require a network and return `None` to signal creation of a new wallet otherwise.
-	if let Some(network) = read_bdk_wallet_network(Arc::clone(&kv_store), Arc::clone(&logger))? {
+	if let Some(network) =
+		read_bdk_wallet_network(Arc::clone(&kv_store), secondary_namespace, Arc::clone(&logger))?
+	{
 		change_set.network = Some(network);
 	} else {
 		return Ok(None);
 	}
 
-	read_bdk_wallet_local_chain(Arc::clone(&kv_store), Arc::clone(&logger))?
+	read_bdk_wallet_local_chain(Arc::clone(&kv_store), secondary_namespace, Arc::clone(&logger))?
 		.map(|local_chain| change_set.local_chain = local_chain);
-	read_bdk_wallet_tx_graph(Arc::clone(&kv_store), Arc::clone(&logger))?
+	read_bdk_wallet_tx_graph(Arc::clone(&kv_store), secondary_namespace, Arc::clone(&logger))?
 		.map(|tx_graph| change_set.tx_graph = tx_graph);
-	read_bdk_wallet_indexer(Arc::clone(&kv_store), Arc::clone(&logger))?
+	read_bdk_wallet_indexer(Arc::clone(&kv_store), secondary_namespace, Arc::clone(&logger))?
 		.map(|indexer| change_set.indexer = indexer);
 	Ok(Some(change_set))
 }

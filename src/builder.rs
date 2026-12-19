@@ -1374,161 +1374,169 @@ fn build_with_store_internal(
 	let mut wallet_persister =
 		KVStoreWalletPersister::new(Arc::clone(&kv_store), Arc::clone(&logger));
 
-	let (bdk_wallet, wallet_signer) = match p2mr_wallet_config {
-		None => {
-			let (descriptor, mut keymap) = Bip84(xprv, KeychainKind::External)
-				.into_wallet_descriptor(&secp_wallet, network_kind)
-				.map_err(|e| {
-					log_error!(logger, "Failed to build external descriptor: {}", e);
-					BuildError::WalletSetupFailed
-				})?;
-			let (change_descriptor, change_keymap) = Bip84(xprv, KeychainKind::Internal)
-				.into_wallet_descriptor(&secp_wallet, network_kind)
-				.map_err(|e| {
-					log_error!(logger, "Failed to build internal descriptor: {}", e);
-					BuildError::WalletSetupFailed
-				})?;
-			keymap.extend(change_keymap);
-			let wallet_signer = crate::wallet::WalletSigner::Bip84(KeyMapWrapper::from(keymap));
-			let bdk_wallet = load_or_create_bdk_wallet(
-				descriptor,
-				change_descriptor,
-				config.network,
-				chain_tip_opt,
-				&mut wallet_persister,
-				&logger,
-			)?
-			.0;
-			(bdk_wallet, wallet_signer)
-		},
-		Some(p2mr_cfg) => {
-			if p2mr_cfg.shrincs_tree_depth == 0
-				|| p2mr_cfg.shrincs_tree_depth > MAX_SHRINCS_TREE_DEPTH
-			{
-				log_error!(
-					logger,
-					"Invalid SHRINCS tree depth {}: must be in 1..={}",
-					p2mr_cfg.shrincs_tree_depth,
-					MAX_SHRINCS_TREE_DEPTH
-				);
-				return Err(BuildError::WalletSetupFailed);
-			}
-			let coin_type = if config.network == Network::Bitcoin { 0 } else { 1 };
-			let fp = xprv.fingerprint(&secp_wallet);
-			let acct_path_str = format!("m/360'/{}'/0'", coin_type);
-			let acct_path = DerivationPath::from_str(&acct_path_str).map_err(|e| {
-				log_error!(logger, "Failed to parse P2MR account path: {}", e);
-				BuildError::WalletSetupFailed
-			})?;
-			let acct_xprv = xprv.derive_priv(&secp_wallet, &acct_path).map_err(|e| {
-				log_error!(logger, "Failed to derive P2MR account key: {}", e);
-				BuildError::WalletSetupFailed
-			})?;
-			let acct_xpub = Xpub::from_priv(&secp_wallet, &acct_xprv);
-			let account = format!("[{}/360'/{}'/0']{}", fp, coin_type, acct_xpub);
+	// Always initialize the primary BIP 84 (P2WPKH) wallet in the default KVStore namespace.
+	let (bip84_descriptor, mut bip84_keymap) = Bip84(xprv, KeychainKind::External)
+		.into_wallet_descriptor(&secp_wallet, network_kind)
+		.map_err(|e| {
+			log_error!(logger, "Failed to build external descriptor: {}", e);
+			BuildError::WalletSetupFailed
+		})?;
+	let (bip84_change_descriptor, bip84_change_keymap) = Bip84(xprv, KeychainKind::Internal)
+		.into_wallet_descriptor(&secp_wallet, network_kind)
+		.map_err(|e| {
+			log_error!(logger, "Failed to build internal descriptor: {}", e);
+			BuildError::WalletSetupFailed
+		})?;
+	bip84_keymap.extend(bip84_change_keymap);
+	let bip84_signer = crate::wallet::WalletSigner::Bip84(KeyMapWrapper::from(bip84_keymap));
+	let bip84_bdk_wallet = load_or_create_bdk_wallet(
+		bip84_descriptor,
+		bip84_change_descriptor,
+		config.network,
+		chain_tip_opt,
+		&mut wallet_persister,
+		&logger,
+	)?
+	.0;
 
-			let shrincs_path_str = format!("m/360'/{}'/1'", coin_type);
-			let shrincs_path = DerivationPath::from_str(&shrincs_path_str).map_err(|e| {
-				log_error!(logger, "Failed to parse SHRINCS derivation path: {}", e);
-				BuildError::WalletSetupFailed
-			})?;
-			let shrincs_seed = bdk_wallet::shrincs::seed_from_xprv(
-				&secp_wallet,
-				&xprv,
-				&shrincs_path,
-			)
-			.map_err(|e| {
-				log_error!(logger, "Failed to derive SHRINCS seed: {}", e);
-				BuildError::WalletSetupFailed
-			})?;
-			let structure =
-				bdk_wallet::shrincs::Structure::balanced(p2mr_cfg.shrincs_tree_depth).map_err(
-					|e| {
-						log_error!(logger, "Invalid SHRINCS structure: {}", e);
-						BuildError::WalletSetupFailed
-					},
-				)?;
-			let (shrincs_sk, shrincs_pk) =
-				bdk_wallet::shrincs::scheme::keygen(&shrincs_seed, structure).map_err(|e| {
-					log_error!(logger, "Failed to generate SHRINCS key: {}", e);
-					BuildError::WalletSetupFailed
-				})?;
-
-			let (receive_desc, change_desc) =
-				bdk_wallet::p2mr::wallet_descriptors(&account, &shrincs_pk);
-			let (bdk_wallet, wallet_was_created) = load_or_create_bdk_wallet(
-				receive_desc,
-				change_desc,
-				config.network,
-				chain_tip_opt,
-				&mut wallet_persister,
-				&logger,
-			)?;
-
-			// SHRINCS stateful signing counters live strictly on the local filesystem, completely
-			// outside KVStore / DualStore / VSS. A restored wallet has no local state file and
-			// therefore automatically falls back to stateless SHRINCS signatures (5,777 bytes)
-			// instead of risking counter reuse.
-			let state_dir = Path::new(&config.storage_dir_path).join("shrincs_state");
-			let mut state_store =
-				bdk_wallet::shrincs::FileStateStore::open(&state_dir).map_err(|e| {
-					log_error!(
-						logger,
-						"Failed to open local SHRINCS state store at {}: {}",
-						state_dir.display(),
-						e
-					);
-					BuildError::StoragePathAccessFailed
-				})?;
-			let existing_state = state_store.state(&shrincs_pk).map_err(|e| {
-				log_error!(logger, "Failed to read local SHRINCS state: {}", e);
-				BuildError::ReadFailed
-			})?;
-			if existing_state.is_none()
-				&& p2mr_cfg.register_fresh_shrincs_state
-				&& wallet_was_created
-			{
-				state_store.register(&shrincs_pk).map_err(|e| {
-					log_error!(logger, "Failed to register fresh SHRINCS key state: {}", e);
-					BuildError::WriteFailed
-				})?;
-				log_info!(
-					logger,
-					"Registered fresh local SHRINCS state for key {} (depth {}, {} stateful sigs)",
-					shrincs_pk,
-					p2mr_cfg.shrincs_tree_depth,
-					1u64 << p2mr_cfg.shrincs_tree_depth
-				);
-			} else if existing_state.is_none() {
-				log_info!(
-					logger,
-					"No local SHRINCS state for key {}; SHRINCS spends will safely use the stateless fallback",
-					shrincs_pk
-				);
-			}
-			let shrincs_signer = bdk_wallet::shrincs::ShrincsSigner::new(
-				shrincs_sk,
-				crate::wallet::ShrincsStateStore::File(state_store),
-			);
-			let wallet_signer = crate::wallet::WalletSigner::P2mr {
-				master_xprv: xprv,
-				shrincs_signer,
-				spend_path: p2mr_cfg.default_spend_path,
-			};
-			(bdk_wallet, wallet_signer)
-		},
-	};
-
-	let wallet = Arc::new(Wallet::new(
-		bdk_wallet,
-		wallet_signer,
+	let mut wallet = Wallet::new(
+		bip84_bdk_wallet,
+		bip84_signer,
 		wallet_persister,
 		Arc::clone(&tx_broadcaster),
 		Arc::clone(&fee_estimator),
 		Arc::clone(&payment_store),
 		Arc::clone(&config),
 		Arc::clone(&logger),
-	));
+	);
+
+	// Optionally attach a secondary BIP 360 P2MR + SHRINCS sub-wallet persisted under its own
+	// secondary KVStore namespace ("p2mr") so the node can generate and spend both P2WPKH and
+	// P2MR addresses side by side.
+	if let Some(p2mr_cfg) = p2mr_wallet_config {
+		if p2mr_cfg.shrincs_tree_depth == 0 || p2mr_cfg.shrincs_tree_depth > MAX_SHRINCS_TREE_DEPTH
+		{
+			log_error!(
+				logger,
+				"Invalid SHRINCS tree depth {}: must be in 1..={}",
+				p2mr_cfg.shrincs_tree_depth,
+				MAX_SHRINCS_TREE_DEPTH
+			);
+			return Err(BuildError::WalletSetupFailed);
+		}
+		let coin_type = if config.network == Network::Bitcoin { 0 } else { 1 };
+		let fp = xprv.fingerprint(&secp_wallet);
+		let acct_path_str = format!("m/360'/{}'/0'", coin_type);
+		let acct_path = DerivationPath::from_str(&acct_path_str).map_err(|e| {
+			log_error!(logger, "Failed to parse P2MR account path: {}", e);
+			BuildError::WalletSetupFailed
+		})?;
+		let acct_xprv = xprv.derive_priv(&secp_wallet, &acct_path).map_err(|e| {
+			log_error!(logger, "Failed to derive P2MR account key: {}", e);
+			BuildError::WalletSetupFailed
+		})?;
+		let acct_xpub = Xpub::from_priv(&secp_wallet, &acct_xprv);
+		let account = format!("[{}/360'/{}'/0']{}", fp, coin_type, acct_xpub);
+
+		let shrincs_path_str = format!("m/360'/{}'/1'", coin_type);
+		let shrincs_path = DerivationPath::from_str(&shrincs_path_str).map_err(|e| {
+			log_error!(logger, "Failed to parse SHRINCS derivation path: {}", e);
+			BuildError::WalletSetupFailed
+		})?;
+		let shrincs_seed = bdk_wallet::shrincs::seed_from_xprv(&secp_wallet, &xprv, &shrincs_path)
+			.map_err(|e| {
+				log_error!(logger, "Failed to derive SHRINCS seed: {}", e);
+				BuildError::WalletSetupFailed
+			})?;
+		let structure = bdk_wallet::shrincs::Structure::balanced(p2mr_cfg.shrincs_tree_depth)
+			.map_err(|e| {
+				log_error!(logger, "Invalid SHRINCS structure: {}", e);
+				BuildError::WalletSetupFailed
+			})?;
+		let (shrincs_sk, shrincs_pk) =
+			bdk_wallet::shrincs::scheme::keygen(&shrincs_seed, structure).map_err(|e| {
+				log_error!(logger, "Failed to generate SHRINCS key: {}", e);
+				BuildError::WalletSetupFailed
+			})?;
+
+		let (receive_desc, change_desc) = bdk_wallet::p2mr::wallet_descriptors(&account, &shrincs_pk);
+		let mut p2mr_persister = KVStoreWalletPersister::new_with_secondary_namespace(
+			Arc::clone(&kv_store),
+			crate::io::BDK_WALLET_P2MR_SECONDARY_NAMESPACE,
+			Arc::clone(&logger),
+		);
+		let (p2mr_bdk_wallet, p2mr_wallet_was_created) = load_or_create_bdk_wallet(
+			receive_desc,
+			change_desc,
+			config.network,
+			chain_tip_opt,
+			&mut p2mr_persister,
+			&logger,
+		)?;
+
+		// SHRINCS stateful signing counters live strictly on the local filesystem, completely
+		// outside KVStore / DualStore / VSS. A restored wallet has no local state file and
+		// therefore automatically falls back to stateless SHRINCS signatures (5,777 bytes)
+		// instead of risking counter reuse.
+		let state_dir = Path::new(&config.storage_dir_path).join("shrincs_state");
+		let mut state_store = bdk_wallet::shrincs::FileStateStore::open(&state_dir).map_err(|e| {
+			log_error!(
+				logger,
+				"Failed to open local SHRINCS state store at {}: {}",
+				state_dir.display(),
+				e
+			);
+			BuildError::StoragePathAccessFailed
+		})?;
+		let existing_state = state_store.state(&shrincs_pk).map_err(|e| {
+			log_error!(logger, "Failed to read local SHRINCS state: {}", e);
+			BuildError::ReadFailed
+		})?;
+		if existing_state.is_none()
+			&& p2mr_cfg.register_fresh_shrincs_state
+			&& p2mr_wallet_was_created
+		{
+			state_store.register(&shrincs_pk).map_err(|e| {
+				log_error!(logger, "Failed to register fresh SHRINCS key state: {}", e);
+				BuildError::WriteFailed
+			})?;
+			log_info!(
+				logger,
+				"Registered fresh local SHRINCS state for key {} (depth {}, {} stateful sigs)",
+				shrincs_pk,
+				p2mr_cfg.shrincs_tree_depth,
+				1u64 << p2mr_cfg.shrincs_tree_depth
+			);
+		} else if existing_state.is_none() {
+			log_info!(
+				logger,
+				"No local SHRINCS state for key {}; SHRINCS spends will safely use the stateless fallback",
+				shrincs_pk
+			);
+		}
+		let shrincs_signer = bdk_wallet::shrincs::ShrincsSigner::new(
+			shrincs_sk,
+			crate::wallet::ShrincsStateStore::File(state_store),
+		);
+		let p2mr_signer = crate::wallet::WalletSigner::P2mr {
+			master_xprv: xprv,
+			shrincs_signer,
+			spend_path: p2mr_cfg.default_spend_path,
+		};
+		let p2mr_wallet = Wallet::new(
+			p2mr_bdk_wallet,
+			p2mr_signer,
+			p2mr_persister,
+			Arc::clone(&tx_broadcaster),
+			Arc::clone(&fee_estimator),
+			Arc::clone(&payment_store),
+			Arc::clone(&config),
+			Arc::clone(&logger),
+		);
+		wallet.set_p2mr_subwallet(Arc::new(p2mr_wallet));
+	}
+
+	let wallet = Arc::new(wallet);
 
 	// Initialize the KeysManager
 	let cur_time = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_err(|e| {
@@ -2479,9 +2487,66 @@ mod tests {
 	}
 
 	#[test]
+	fn p2mr_dual_subwallet_generates_both_p2wpkh_and_p2mr_addresses() {
+		use crate::config::{OnchainAddressType, P2mrSpendPath, P2mrWalletConfig};
+		use bitcoin::Network;
+
+		// Standard BIP 84 wallet: P2wpkh works, P2mr returns WalletOperationFailed.
+		{
+			let dir = TestTempDir::new("bip84-only");
+			let kv_store: Arc<DynStore> = Arc::new(InMemoryStore::new());
+			let mut builder = NodeBuilder::new();
+			builder.set_log_facade_logger();
+			builder.set_network(Network::Signet);
+			builder.set_storage_dir_path(dir.path().to_string_lossy().into_owned());
+			let node = builder.build_with_store(test_node_entropy([55u8; 64]), kv_store).unwrap();
+			let wpkh = node
+				.onchain_payment()
+				.new_address_with_type(OnchainAddressType::P2wpkh)
+				.unwrap();
+			assert!(wpkh.to_string().starts_with("tb1q"));
+			assert!(node
+				.onchain_payment()
+				.new_address_with_type(OnchainAddressType::P2mr)
+				.is_err());
+		}
+
+		// P2MR-enabled wallet: both P2wpkh (tb1q...) and P2mr (tb1z...) coexist cleanly.
+		{
+			let dir = TestTempDir::new("dual-p2wpkh-p2mr");
+			let kv_store: Arc<DynStore> = Arc::new(InMemoryStore::new());
+			let mut builder = NodeBuilder::new();
+			builder.set_log_facade_logger();
+			builder.set_network(Network::Signet);
+			builder.set_storage_dir_path(dir.path().to_string_lossy().into_owned());
+			builder.set_p2mr_wallet(P2mrWalletConfig {
+				default_spend_path: P2mrSpendPath::Shrincs,
+				shrincs_tree_depth: 4,
+				register_fresh_shrincs_state: true,
+			});
+			let node = builder
+				.build_with_store(test_node_entropy([56u8; 64]), Arc::clone(&kv_store))
+				.unwrap();
+			let default_addr = node.onchain_payment().new_address().unwrap();
+			let p2mr_addr = node
+				.onchain_payment()
+				.new_address_with_type(OnchainAddressType::P2mr)
+				.unwrap();
+			let wpkh_addr = node
+				.onchain_payment()
+				.new_address_with_type(OnchainAddressType::P2wpkh)
+				.unwrap();
+			assert!(default_addr.to_string().starts_with("tb1z"));
+			assert!(p2mr_addr.to_string().starts_with("tb1z"));
+			assert_ne!(default_addr, p2mr_addr);
+			assert!(wpkh_addr.to_string().starts_with("tb1q"));
+		}
+	}
+
+	#[test]
 	#[ignore = "requires live network access to SHRINCSnet Electrum (ssl://hashcover.space:50002)"]
 	fn live_shrincsnet_electrum_sync_smoke_test() {
-		use crate::config::{P2mrSpendPath, P2mrWalletConfig, ShrincsKeyState};
+		use crate::config::{OnchainAddressType, P2mrSpendPath, P2mrWalletConfig, ShrincsKeyState};
 		use bitcoin::Network;
 
 		let dir = TestTempDir::new("p2mr-shrincsnet");
@@ -2502,8 +2567,16 @@ mod tests {
 		let best_block = node.status().current_best_block;
 		assert!(best_block.height > 1889, "unexpected SHRINCSnet height: {}", best_block.height);
 
-		let addr = node.onchain_payment().new_address().unwrap();
-		assert!(addr.to_string().starts_with("tb1z"));
+		let p2mr_addr = node
+			.onchain_payment()
+			.new_address_with_type(OnchainAddressType::P2mr)
+			.unwrap();
+		let wpkh_addr = node
+			.onchain_payment()
+			.new_address_with_type(OnchainAddressType::P2wpkh)
+			.unwrap();
+		assert!(p2mr_addr.to_string().starts_with("tb1z"));
+		assert!(wpkh_addr.to_string().starts_with("tb1q"));
 		assert_eq!(
 			node.onchain_payment().shrincs_key_state(),
 			Ok(Some(ShrincsKeyState::Stateful { next_counter: 0, remaining: 16 }))

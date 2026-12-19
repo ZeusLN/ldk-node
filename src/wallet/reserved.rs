@@ -55,6 +55,11 @@ impl ReservedOutpoints {
 		self.pending_fundings.insert(user_channel_id, funding);
 	}
 
+	/// Returns whether `user_channel_id` has a pending funding reservation.
+	pub(crate) fn has_pending_funding(&self, user_channel_id: u128) -> bool {
+		self.pending_fundings.contains_key(&user_channel_id)
+	}
+
 	/// Returns what the funding transaction of the channel with `user_channel_id` is built with,
 	/// if set. Its inputs are no longer reserved: the caller builds the transaction and reserves
 	/// what it spends with [`Self::insert_built_funding`], without releasing the wallet lock.

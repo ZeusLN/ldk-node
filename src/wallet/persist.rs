@@ -20,12 +20,19 @@ use crate::types::DynStore;
 pub(crate) struct KVStoreWalletPersister {
 	latest_change_set: Option<ChangeSet>,
 	kv_store: Arc<DynStore>,
+	secondary_namespace: &'static str,
 	logger: Arc<Logger>,
 }
 
 impl KVStoreWalletPersister {
 	pub(crate) fn new(kv_store: Arc<DynStore>, logger: Arc<Logger>) -> Self {
-		Self { latest_change_set: None, kv_store, logger }
+		Self::new_with_secondary_namespace(kv_store, "", logger)
+	}
+
+	pub(crate) fn new_with_secondary_namespace(
+		kv_store: Arc<DynStore>, secondary_namespace: &'static str, logger: Arc<Logger>,
+	) -> Self {
+		Self { latest_change_set: None, kv_store, secondary_namespace, logger }
 	}
 }
 
@@ -40,6 +47,7 @@ impl WalletPersister for KVStoreWalletPersister {
 
 		let change_set_opt = read_bdk_wallet_change_set(
 			Arc::clone(&persister.kv_store),
+			persister.secondary_namespace,
 			Arc::clone(&persister.logger),
 		)?;
 
@@ -90,6 +98,7 @@ impl WalletPersister for KVStoreWalletPersister {
 				write_bdk_wallet_descriptor(
 					&descriptor,
 					Arc::clone(&persister.kv_store),
+					persister.secondary_namespace,
 					Arc::clone(&persister.logger),
 				)?;
 			}
@@ -113,6 +122,7 @@ impl WalletPersister for KVStoreWalletPersister {
 				write_bdk_wallet_change_descriptor(
 					&change_descriptor,
 					Arc::clone(&persister.kv_store),
+					persister.secondary_namespace,
 					Arc::clone(&persister.logger),
 				)?;
 			}
@@ -134,6 +144,7 @@ impl WalletPersister for KVStoreWalletPersister {
 				write_bdk_wallet_network(
 					&network,
 					Arc::clone(&persister.kv_store),
+					persister.secondary_namespace,
 					Arc::clone(&persister.logger),
 				)?;
 			}
@@ -158,6 +169,7 @@ impl WalletPersister for KVStoreWalletPersister {
 			write_bdk_wallet_indexer(
 				&latest_change_set.indexer,
 				Arc::clone(&persister.kv_store),
+				persister.secondary_namespace,
 				Arc::clone(&persister.logger),
 			)?;
 		}
@@ -167,6 +179,7 @@ impl WalletPersister for KVStoreWalletPersister {
 			write_bdk_wallet_tx_graph(
 				&latest_change_set.tx_graph,
 				Arc::clone(&persister.kv_store),
+				persister.secondary_namespace,
 				Arc::clone(&persister.logger),
 			)?;
 		}
@@ -176,6 +189,7 @@ impl WalletPersister for KVStoreWalletPersister {
 			write_bdk_wallet_local_chain(
 				&latest_change_set.local_chain,
 				Arc::clone(&persister.kv_store),
+				persister.secondary_namespace,
 				Arc::clone(&persister.logger),
 			)?;
 		}

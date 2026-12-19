@@ -294,6 +294,11 @@ interface SpontaneousPayment {
 	void send_probes(u64 amount_msat, PublicKey node_id);
 };
 
+enum OnchainAddressType {
+	"P2wpkh",
+	"P2mr",
+};
+
 enum P2mrSpendPath {
 	"Shrincs",
 	"Ecc",
@@ -323,6 +328,8 @@ dictionary WalletUtxo {
 interface OnchainPayment {
 	[Throws=NodeError]
 	Address new_address();
+	[Throws=NodeError]
+	Address new_address_with_type(OnchainAddressType address_type);
 	[Throws=NodeError]
 	Txid send_to_address([ByRef]Address address, u64 amount_sats, FeeRate? fee_rate);
 	[Throws=NodeError]
