@@ -819,6 +819,7 @@ where
 						&their_network_key,
 					),
 					None,
+					None,
 				) {
 					log_error!(
 						self.logger,
