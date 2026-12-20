@@ -1738,6 +1738,8 @@ public protocol BuilderProtocol : AnyObject {
     
     func setPathfindingScoresSource(url: String) 
     
+    func setPqP2pConfig(config: PqP2pConfig) 
+    
     func setStorageDirPath(storageDirPath: String) 
     
 }
@@ -2023,6 +2025,13 @@ open func setP2mrWallet(config: P2mrWalletConfig) {try! rustCall() {
 open func setPathfindingScoresSource(url: String) {try! rustCall() {
     uniffi_ldk_node_fn_method_builder_set_pathfinding_scores_source(self.uniffiClonePointer(),
         FfiConverterString.lower(url),$0
+    )
+}
+}
+    
+open func setPqP2pConfig(config: PqP2pConfig) {try! rustCall() {
+    uniffi_ldk_node_fn_method_builder_set_pq_p2p_config(self.uniffiClonePointer(),
+        FfiConverterTypePqP2pConfig.lower(config),$0
     )
 }
 }
@@ -2909,6 +2918,12 @@ public protocol NodeProtocol : AnyObject {
     
     func payment(paymentId: PaymentId)  -> PaymentDetails?
     
+    func pqMlkemPubkey()  -> Data?
+    
+    func pqNodeAnnouncementTlv()  -> Data?
+    
+    func pqP2pConfig()  -> PqP2pConfig
+    
     func removePayment(paymentId: PaymentId) throws 
     
     func resetNetworkGraph() throws 
@@ -3254,6 +3269,27 @@ open func payment(paymentId: PaymentId) -> PaymentDetails? {
     return try!  FfiConverterOptionTypePaymentDetails.lift(try! rustCall() {
     uniffi_ldk_node_fn_method_node_payment(self.uniffiClonePointer(),
         FfiConverterTypePaymentId.lower(paymentId),$0
+    )
+})
+}
+    
+open func pqMlkemPubkey() -> Data? {
+    return try!  FfiConverterOptionData.lift(try! rustCall() {
+    uniffi_ldk_node_fn_method_node_pq_mlkem_pubkey(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+open func pqNodeAnnouncementTlv() -> Data? {
+    return try!  FfiConverterOptionData.lift(try! rustCall() {
+    uniffi_ldk_node_fn_method_node_pq_node_announcement_tlv(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+open func pqP2pConfig() -> PqP2pConfig {
+    return try!  FfiConverterTypePqP2pConfig.lift(try! rustCall() {
+    uniffi_ldk_node_fn_method_node_pq_p2p_config(self.uniffiClonePointer(),$0
     )
 })
 }
@@ -7592,6 +7628,72 @@ public func FfiConverterTypePeerDetails_lower(_ value: PeerDetails) -> RustBuffe
 }
 
 
+public struct PqP2pConfig {
+    public var transportMode: PqTransportMode
+    public var onionMode: PqOnionMode
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(transportMode: PqTransportMode, onionMode: PqOnionMode) {
+        self.transportMode = transportMode
+        self.onionMode = onionMode
+    }
+}
+
+
+
+extension PqP2pConfig: Equatable, Hashable {
+    public static func ==(lhs: PqP2pConfig, rhs: PqP2pConfig) -> Bool {
+        if lhs.transportMode != rhs.transportMode {
+            return false
+        }
+        if lhs.onionMode != rhs.onionMode {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(transportMode)
+        hasher.combine(onionMode)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePqP2pConfig: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PqP2pConfig {
+        return
+            try PqP2pConfig(
+                transportMode: FfiConverterTypePqTransportMode.read(from: &buf), 
+                onionMode: FfiConverterTypePqOnionMode.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: PqP2pConfig, into buf: inout [UInt8]) {
+        FfiConverterTypePqTransportMode.write(value.transportMode, into: &buf)
+        FfiConverterTypePqOnionMode.write(value.onionMode, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePqP2pConfig_lift(_ buf: RustBuffer) throws -> PqP2pConfig {
+    return try FfiConverterTypePqP2pConfig.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePqP2pConfig_lower(_ value: PqP2pConfig) -> RustBuffer {
+    return FfiConverterTypePqP2pConfig.lower(value)
+}
+
+
 public struct RouteHintHop {
     public var srcNodeId: PublicKey
     public var shortChannelId: UInt64
@@ -8172,6 +8274,8 @@ public enum BuildError {
     
     case AsyncPaymentsConfigMismatch(message: String)
     
+    case InvalidPqP2pConfig(message: String)
+    
 }
 
 
@@ -8244,6 +8348,10 @@ public struct FfiConverterTypeBuildError: FfiConverterRustBuffer {
             message: try FfiConverterString.read(from: &buf)
         )
         
+        case 15: return .InvalidPqP2pConfig(
+            message: try FfiConverterString.read(from: &buf)
+        )
+        
 
         default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -8283,6 +8391,8 @@ public struct FfiConverterTypeBuildError: FfiConverterRustBuffer {
             writeInt(&buf, Int32(13))
         case .AsyncPaymentsConfigMismatch(_ /* message is ignored*/):
             writeInt(&buf, Int32(14))
+        case .InvalidPqP2pConfig(_ /* message is ignored*/):
+            writeInt(&buf, Int32(15))
 
         
         }
@@ -10784,6 +10894,155 @@ extension PendingSweepBalance: Equatable, Hashable {}
 // Note that we don't yet support `indirect` for enums.
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 
+public enum PqOnionMode {
+    
+    case classicalOnly
+    case pqPreferred
+    case pqStrict
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePqOnionMode: FfiConverterRustBuffer {
+    typealias SwiftType = PqOnionMode
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PqOnionMode {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .classicalOnly
+        
+        case 2: return .pqPreferred
+        
+        case 3: return .pqStrict
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: PqOnionMode, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .classicalOnly:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .pqPreferred:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .pqStrict:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePqOnionMode_lift(_ buf: RustBuffer) throws -> PqOnionMode {
+    return try FfiConverterTypePqOnionMode.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePqOnionMode_lower(_ value: PqOnionMode) -> RustBuffer {
+    return FfiConverterTypePqOnionMode.lower(value)
+}
+
+
+
+extension PqOnionMode: Equatable, Hashable {}
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
+public enum PqTransportMode {
+    
+    case classicalOnly
+    case pqPreferredWithFallback
+    case pqPreferredNoFallback
+    case pqStrict
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePqTransportMode: FfiConverterRustBuffer {
+    typealias SwiftType = PqTransportMode
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PqTransportMode {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .classicalOnly
+        
+        case 2: return .pqPreferredWithFallback
+        
+        case 3: return .pqPreferredNoFallback
+        
+        case 4: return .pqStrict
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: PqTransportMode, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .classicalOnly:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .pqPreferredWithFallback:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .pqPreferredNoFallback:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .pqStrict:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePqTransportMode_lift(_ buf: RustBuffer) throws -> PqTransportMode {
+    return try FfiConverterTypePqTransportMode.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePqTransportMode_lower(_ value: PqTransportMode) -> RustBuffer {
+    return FfiConverterTypePqTransportMode.lower(value)
+}
+
+
+
+extension PqTransportMode: Equatable, Hashable {}
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 public enum QrPaymentResult {
     
     case onchain(txid: Txid
@@ -11289,6 +11548,30 @@ fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterString.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionData: FfiConverterRustBuffer {
+    typealias SwiftType = Data?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterData.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterData.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -14129,6 +14412,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_ldk_node_checksum_method_builder_set_pathfinding_scores_source() != 63501) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_ldk_node_checksum_method_builder_set_pq_p2p_config() != 15689) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_ldk_node_checksum_method_builder_set_storage_dir_path() != 59019) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -14262,6 +14548,15 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ldk_node_checksum_method_node_payment() != 60296) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_ldk_node_checksum_method_node_pq_mlkem_pubkey() != 28463) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_ldk_node_checksum_method_node_pq_node_announcement_tlv() != 14580) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_ldk_node_checksum_method_node_pq_p2p_config() != 8064) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ldk_node_checksum_method_node_remove_payment() != 47952) {

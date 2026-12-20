@@ -49,7 +49,7 @@ use crate::chain::ChainSource;
 use crate::config::{
 	default_user_config, may_announce_channel, AnnounceError, AsyncPaymentsRole,
 	BitcoindRestClientConfig, Config, ElectrumSyncConfig, EsploraSyncConfig, P2mrDescriptorPolicy,
-	P2mrSpendPath, P2mrWalletConfig, DEFAULT_ESPLORA_SERVER_URL, DEFAULT_LOG_FILENAME,
+	P2mrSpendPath, P2mrWalletConfig, PqP2pConfig, DEFAULT_ESPLORA_SERVER_URL, DEFAULT_LOG_FILENAME,
 	DEFAULT_LOG_LEVEL, MAX_SHRINCS_TREE_DEPTH,
 };
 use crate::connection::ConnectionManager;
@@ -193,6 +193,8 @@ pub enum BuildError {
 	NetworkMismatch,
 	/// The role of the node in an asynchronous payments context is not compatible with the current configuration.
 	AsyncPaymentsConfigMismatch,
+	/// Experimental post-quantum P2P or onion routing was requested on an unsupported network.
+	InvalidPqP2pConfig,
 }
 
 impl fmt::Display for BuildError {
@@ -225,6 +227,12 @@ impl fmt::Display for BuildError {
 					"The async payments role is not compatible with the current configuration."
 				)
 			},
+			Self::InvalidPqP2pConfig => {
+				write!(
+					f,
+					"Experimental post-quantum P2P/onion policies are only supported on Signet (SHRINCSnet) and Regtest."
+				)
+			},
 		}
 	}
 }
@@ -249,6 +257,7 @@ pub struct NodeBuilder {
 	runtime_handle: Option<tokio::runtime::Handle>,
 	pathfinding_scores_sync_config: Option<PathfindingScoresSyncConfig>,
 	p2mr_wallet_config: Option<P2mrWalletConfig>,
+	pq_p2p_config: Option<PqP2pConfig>,
 }
 
 impl NodeBuilder {
@@ -267,6 +276,7 @@ impl NodeBuilder {
 		let runtime_handle = None;
 		let pathfinding_scores_sync_config = None;
 		let p2mr_wallet_config = None;
+		let pq_p2p_config = None;
 		Self {
 			config,
 			chain_data_source_config,
@@ -277,6 +287,7 @@ impl NodeBuilder {
 			async_payments_role: None,
 			pathfinding_scores_sync_config,
 			p2mr_wallet_config,
+			pq_p2p_config,
 		}
 	}
 
@@ -299,6 +310,17 @@ impl NodeBuilder {
 	/// `false` so the signer safely falls back to stateless SHRINCS signatures.
 	pub fn set_p2mr_wallet(&mut self, config: P2mrWalletConfig) -> &mut Self {
 		self.p2mr_wallet_config = Some(config);
+		self
+	}
+
+	/// Configures experimental Milestone M4 hybrid post-quantum BOLT 8 P2P transport and
+	/// BOLT 4 onion routing policies.
+	///
+	/// Non-classical modes are strictly gated to Signet (SHRINCSnet) and Regtest; attempting to
+	/// build a node with PQ P2P/onion enabled on mainnet or testnet returns
+	/// [`BuildError::InvalidPqP2pConfig`].
+	pub fn set_pq_p2p_config(&mut self, config: PqP2pConfig) -> &mut Self {
+		self.pq_p2p_config = Some(config);
 		self
 	}
 
@@ -789,6 +811,7 @@ impl NodeBuilder {
 			self.pathfinding_scores_sync_config.as_ref(),
 			self.async_payments_role,
 			self.p2mr_wallet_config.as_ref(),
+			self.pq_p2p_config.as_ref(),
 			seed_bytes,
 			runtime,
 			logger,
@@ -1009,6 +1032,12 @@ impl ArcedNodeBuilder {
 		self.inner.write().unwrap().set_p2mr_wallet(config);
 	}
 
+	/// Configures experimental Milestone M4 hybrid post-quantum BOLT 8 P2P transport and
+	/// BOLT 4 onion routing policies.
+	pub fn set_pq_p2p_config(&self, config: PqP2pConfig) {
+		self.inner.write().unwrap().set_pq_p2p_config(config);
+	}
+
 	/// Sets the Bitcoin network used.
 	pub fn set_network(&self, network: Network) {
 		self.inner.write().unwrap().set_network(network);
@@ -1208,9 +1237,27 @@ fn build_with_store_internal(
 	liquidity_source_config: Option<&LiquiditySourceConfig>,
 	pathfinding_scores_sync_config: Option<&PathfindingScoresSyncConfig>,
 	async_payments_role: Option<AsyncPaymentsRole>, p2mr_wallet_config: Option<&P2mrWalletConfig>,
-	seed_bytes: [u8; 64], runtime: Arc<Runtime>, logger: Arc<Logger>, kv_store: Arc<DynStore>,
+	pq_p2p_config: Option<&PqP2pConfig>, seed_bytes: [u8; 64], runtime: Arc<Runtime>,
+	logger: Arc<Logger>, kv_store: Arc<DynStore>,
 ) -> Result<Node, BuildError> {
 	optionally_install_rustls_cryptoprovider();
+
+	let effective_pq_p2p_config = pq_p2p_config.copied().unwrap_or_default();
+	if effective_pq_p2p_config.is_pq_enabled()
+		&& !matches!(config.network, Network::Signet | Network::Regtest)
+	{
+		log_error!(
+			logger,
+			"Refusing experimental PQ P2P/onion configuration on unsupported network: {}",
+			config.network
+		);
+		return Err(BuildError::InvalidPqP2pConfig);
+	}
+	let pq_transport_keypair = if effective_pq_p2p_config.is_pq_enabled() {
+		Some(Arc::new(crate::pq::derive_node_mlkem768_keypair(&seed_bytes, config.network)))
+	} else {
+		None
+	};
 
 	if let Err(err) = may_announce_channel(&config) {
 		if config.announcement_addresses.is_some() {
@@ -2087,6 +2134,8 @@ fn build_with_store_internal(
 		node_metrics,
 		om_mailbox,
 		async_payments_role,
+		pq_p2p_config: effective_pq_p2p_config,
+		pq_transport_keypair,
 	})
 }
 
@@ -2313,8 +2362,7 @@ mod tests {
 
 		fn list(
 			&self, primary_namespace: &str, secondary_namespace: &str,
-		) -> Pin<Box<dyn Future<Output = Result<Vec<String>, io::Error>> + 'static + Send>>
-		{
+		) -> Pin<Box<dyn Future<Output = Result<Vec<String>, io::Error>> + 'static + Send>> {
 			let res = KVStoreSync::list(self, primary_namespace, secondary_namespace);
 			Box::pin(async move { res })
 		}
@@ -2629,5 +2677,81 @@ mod tests {
 		);
 
 		node.stop().unwrap();
+	}
+
+	#[test]
+	fn pq_p2p_config_is_gated_to_signet_and_regtest() {
+		use crate::config::{PqOnionMode, PqP2pConfig, PqTransportMode};
+		use crate::pq::{decode_mlkem768_node_tlv, MLKEM768_EK_LEN};
+		use bitcoin::Network;
+
+		let pq_cfg = PqP2pConfig {
+			transport_mode: PqTransportMode::PqPreferredWithFallback,
+			onion_mode: PqOnionMode::PqPreferred,
+		};
+
+		// Mainnet and testnets must reject non-classical PQ P2P/onion policies.
+		for unsupported in [Network::Bitcoin, Network::Testnet, Network::Testnet4] {
+			let dir = TestTempDir::new("pq-p2p-reject");
+			let kv_store: Arc<DynStore> = Arc::new(InMemoryStore::new());
+			let mut builder = NodeBuilder::new();
+			builder.set_log_facade_logger();
+			builder.set_network(unsupported);
+			builder.set_storage_dir_path(dir.path().to_string_lossy().into_owned());
+			builder.set_pq_p2p_config(pq_cfg);
+			let err = builder
+				.build_with_store(test_node_entropy([71u8; 64]), kv_store)
+				.err()
+				.expect("expected InvalidPqP2pConfig");
+			assert_eq!(err, BuildError::InvalidPqP2pConfig);
+		}
+
+		// Classical-only config is allowed on mainnet and produces no ML-KEM key.
+		{
+			let dir = TestTempDir::new("pq-p2p-mainnet-classical");
+			let kv_store: Arc<DynStore> = Arc::new(InMemoryStore::new());
+			let mut builder = NodeBuilder::new();
+			builder.set_log_facade_logger();
+			builder.set_network(Network::Bitcoin);
+			builder.set_storage_dir_path(dir.path().to_string_lossy().into_owned());
+			builder.set_pq_p2p_config(PqP2pConfig::default());
+			let node = builder.build_with_store(test_node_entropy([72u8; 64]), kv_store).unwrap();
+			assert_eq!(node.pq_p2p_config(), PqP2pConfig::default());
+			assert!(node.pq_mlkem_pubkey().is_none());
+			assert!(node.pq_node_announcement_tlv().is_none());
+		}
+
+		// Signet (SHRINCSnet) accepts PQ P2P/onion and derives a deterministic ML-KEM-768 key.
+		let dir = TestTempDir::new("pq-p2p-signet");
+		let kv_store: Arc<DynStore> = Arc::new(InMemoryStore::new());
+		let seed = [73u8; 64];
+		let first_pk = {
+			let mut builder = NodeBuilder::new();
+			builder.set_log_facade_logger();
+			builder.set_network(Network::Signet);
+			builder.set_storage_dir_path(dir.path().to_string_lossy().into_owned());
+			builder.set_pq_p2p_config(pq_cfg);
+			let node =
+				builder.build_with_store(test_node_entropy(seed), Arc::clone(&kv_store)).unwrap();
+			assert_eq!(node.pq_p2p_config(), pq_cfg);
+			let pk = node.pq_mlkem_pubkey().expect("expected ML-KEM-768 pubkey on Signet");
+			assert_eq!(pk.len(), MLKEM768_EK_LEN);
+			let tlv =
+				node.pq_node_announcement_tlv().expect("expected ML-KEM-768 node_announcement TLV");
+			let decoded = decode_mlkem768_node_tlv(&tlv).unwrap().unwrap();
+			assert_eq!(decoded.as_slice(), pk.as_slice());
+			pk
+		};
+
+		// Restarting with the same seed yields the exact same ML-KEM-768 pubkey.
+		{
+			let mut builder = NodeBuilder::new();
+			builder.set_log_facade_logger();
+			builder.set_network(Network::Signet);
+			builder.set_storage_dir_path(dir.path().to_string_lossy().into_owned());
+			builder.set_pq_p2p_config(pq_cfg);
+			let node = builder.build_with_store(test_node_entropy(seed), kv_store).unwrap();
+			assert_eq!(node.pq_mlkem_pubkey().as_deref(), Some(first_pk.as_slice()));
+		}
 	}
 }

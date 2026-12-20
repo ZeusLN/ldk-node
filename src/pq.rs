@@ -18,6 +18,9 @@ use std::sync::{Arc, Mutex};
 use bdk_wallet::shrincs::{
 	FileStateStore, KeyState, PublicKey as BdkShrincsPk, StateStore as BdkStateStore, Structure,
 };
+use bitcoin::hashes::sha256::Hash as Sha256;
+use bitcoin::hashes::{Hash, HashEngine};
+use bitcoin::Network;
 use lightning::ln::chan_utils_p2mr::ShrincsPublicKey;
 use lightning::sign::pq::{PqChannelPublicKeys, ShrincsCounterStore};
 
@@ -27,10 +30,47 @@ pub use lightning::ln::pq_channel::{
 	PqChannelPhase, PqChannelReadyMsg, PqChannelState, PqClosingSignedMsg, PqCommitmentSignedMsg,
 	PqFundingCreatedMsg, PqFundingSignedMsg, PqOpenChannelMsg, PqRevokeAndAckMsg, PqWireMessage,
 };
+pub use lightning::ln::pq_onion::{
+	construct_pq_onion_packet, create_pq_onion_failure, decrypt_pq_onion_failure,
+	obfuscate_pq_onion_failure, peel_pq_onion_hop, pq_onion_kem_combine, select_onion_mode,
+	OnionMode, PqOnionError, PqOnionHopSpec, PqOnionPacket, PqOnionPolicy, PqPeeledHop,
+	PQ_FAILURE_PACKET_LEN, PQ_ONION_MAX_HOPS, PQ_ONION_PACKET_LEN, PQ_ONION_ROUTING_INFO_SIZE,
+	PQ_ONION_VERSION, TLV_UPDATE_ADD_HTLC_PQ_ONION,
+};
+pub use lightning::ln::pq_transport::{
+	combine_hybrid_shared_secret, decode_mlkem768_node_tlv, detect_inbound_handshake_version,
+	encapsulate_mlkem768, encode_mlkem768_node_tlv, select_outbound_transport,
+	validate_mlkem768_ek, HandshakeVersion, PqPeerChannelEncryptor, PqTransportError,
+	PqTransportKeypair, PqTransportPolicy, HANDSHAKE_VERSION_CLASSICAL,
+	HANDSHAKE_VERSION_PQ_MLKEM768, MLKEM768_CT_LEN, MLKEM768_EK_LEN, MLKEM768_SS_LEN,
+	NODE_ANNOUNCEMENT_TLV_MLKEM768_PK, PQ_ACT_ONE_LEN, PQ_ACT_THREE_LEN, PQ_ACT_TWO_LEN,
+};
 pub use lightning::sign::pq::{
 	InMemoryPqChannelSigner, PqChannelSigner, PqRole, DEFAULT_SHRINCS_TREE_DEPTH,
 };
 pub use lightning_types::features::{ChannelCryptoPolicy, PqNegotiationError};
+
+const MLKEM768_NODE_KEY_DOMAIN: &[u8] = b"ldk-node/pq-p2p/mlkem768-v1";
+
+/// Deterministically derives a node's static FIPS 203 ML-KEM-768 keypair from the
+/// 64-byte node entropy seed and Bitcoin network, using domain-separated SHA-256.
+pub fn derive_node_mlkem768_keypair(seed_bytes: &[u8; 64], network: Network) -> PqTransportKeypair {
+	let network_tag: &[u8] = match network {
+		Network::Bitcoin => b"bitcoin",
+		Network::Testnet => b"testnet",
+		Network::Testnet4 => b"testnet4",
+		Network::Signet => b"signet",
+		Network::Regtest => b"regtest",
+	};
+	let mut engine = Sha256::engine();
+	engine.input(MLKEM768_NODE_KEY_DOMAIN);
+	engine.input(&[0x00]);
+	engine.input(network_tag);
+	engine.input(&[0x00]);
+	engine.input(seed_bytes);
+	let derived_seed = Sha256::from_engine(engine).to_byte_array();
+	PqTransportKeypair::derive_from_seed(&derived_seed)
+}
 
 /// Local-only durable [`ShrincsCounterStore`] backed by `bdk_wallet::shrincs::FileStateStore`
 /// in `<storage_dir_path>/shrincs_state` (never synced to VSS).
@@ -265,5 +305,66 @@ mod tests {
 		let _ = std::fs::remove_dir_all(&dir_a);
 		let _ = std::fs::remove_dir_all(&dir_b);
 		let _ = std::fs::remove_dir_all(&dir_restore);
+	}
+
+	#[test]
+	fn node_mlkem768_keypair_is_deterministic_and_network_separated() {
+		let seed = [0x42u8; 64];
+		let kp1 = derive_node_mlkem768_keypair(&seed, Network::Signet);
+		let kp2 = derive_node_mlkem768_keypair(&seed, Network::Signet);
+		let kp_regtest = derive_node_mlkem768_keypair(&seed, Network::Regtest);
+
+		assert_eq!(kp1.encapsulation_key_bytes(), kp2.encapsulation_key_bytes());
+		assert_ne!(kp1.encapsulation_key_bytes(), kp_regtest.encapsulation_key_bytes());
+
+		let tlv = encode_mlkem768_node_tlv(&kp1.encapsulation_key_bytes()).unwrap();
+		let decoded = decode_mlkem768_node_tlv(&tlv).unwrap();
+		assert_eq!(decoded, Some(kp1.encapsulation_key_bytes()));
+	}
+
+	#[test]
+	fn pq_transport_and_onion_policies_roundtrip() {
+		use crate::config::{PqOnionMode, PqP2pConfig, PqTransportMode};
+		use lightning_types::features::NodeFeatures;
+
+		let cfg = PqP2pConfig::default();
+		assert!(!cfg.is_pq_enabled());
+		assert_eq!(PqTransportPolicy::from(cfg.transport_mode), PqTransportPolicy::ClassicalOnly);
+		assert_eq!(PqOnionPolicy::from(cfg.onion_mode), PqOnionPolicy::ClassicalOnly);
+
+		let pq_cfg = PqP2pConfig {
+			transport_mode: PqTransportMode::PqPreferredWithFallback,
+			onion_mode: PqOnionMode::PqPreferred,
+		};
+		assert!(pq_cfg.is_pq_enabled());
+		assert_eq!(
+			select_outbound_transport(PqTransportPolicy::from(pq_cfg.transport_mode), true),
+			Ok(HandshakeVersion::HybridMlKem768)
+		);
+		assert_eq!(
+			select_outbound_transport(PqTransportPolicy::from(pq_cfg.transport_mode), false),
+			Ok(HandshakeVersion::Classical)
+		);
+		assert_eq!(
+			select_outbound_transport(
+				PqTransportPolicy::from(PqTransportMode::PqPreferredNoFallback),
+				false
+			),
+			Err(PqTransportError::PeerMissingPqTransport)
+		);
+
+		let mut pq_features = NodeFeatures::empty();
+		pq_features.set_pq_onion_mlkem_optional();
+		assert_eq!(
+			select_onion_mode(PqOnionPolicy::from(pq_cfg.onion_mode), &[(&pq_features, true)]),
+			Ok(OnionMode::HybridPqMlKem768)
+		);
+		assert_eq!(
+			select_onion_mode(
+				PqOnionPolicy::from(PqOnionMode::PqStrict),
+				&[(&NodeFeatures::empty(), false)]
+			),
+			Err(PqOnionError::RouteMissingPqOnion)
+		);
 	}
 }
