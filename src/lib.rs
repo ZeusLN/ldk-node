@@ -230,6 +230,7 @@ pub struct Node {
 	async_payments_role: Option<AsyncPaymentsRole>,
 	pq_p2p_config: PqP2pConfig,
 	pq_transport_keypair: Option<Arc<crate::pq::PqTransportKeypair>>,
+	pq_gossip_keypair: Option<Arc<crate::pq::PqGossipKeypair>>,
 }
 
 impl Node {
@@ -934,6 +935,34 @@ impl Node {
 	#[cfg(not(feature = "uniffi"))]
 	pub fn pq_transport_keypair(&self) -> Option<Arc<crate::pq::PqTransportKeypair>> {
 		self.pq_transport_keypair.clone()
+	}
+
+	/// Returns this node's dedicated 48-byte gossip SHRINCS public key when post-quantum
+	/// P2P/gossip is enabled on Signet (SHRINCSnet) or Regtest.
+	///
+	/// Strictly isolated from on-chain P2MR wallet keys and channel funding keys. Returns `None`
+	/// when running in classical-only mode.
+	pub fn pq_gossip_pubkey(&self) -> Option<Vec<u8>> {
+		self.pq_gossip_keypair.as_ref().map(|kp| kp.pubkey().to_vec())
+	}
+
+	/// Returns the canonical BigSize `node_announcement` TLV (`type = 65541`, 112-byte payload)
+	/// binding this node's dedicated gossip SHRINCS public key to its secp256k1 `node_id`.
+	///
+	/// Returns `None` when post-quantum P2P/gossip is disabled.
+	pub fn pq_gossip_node_tlv(&self) -> Option<Vec<u8>> {
+		let kp = self.pq_gossip_keypair.as_ref()?;
+		let node_sk = self.keys_manager.get_node_secret_key();
+		let pk = kp.pubkey();
+		let binding_sig = crate::pq::sign_shrincs_gossip_binding(&node_sk, &pk);
+		crate::pq::encode_shrincs_gossip_node_tlv(&pk, &binding_sig).ok()
+	}
+
+	/// Returns this node's dedicated stateless gossip SHRINCS keypair when PQ P2P/gossip is
+	/// enabled on Signet (SHRINCSnet) or Regtest.
+	#[cfg(not(feature = "uniffi"))]
+	pub fn pq_gossip_keypair(&self) -> Option<Arc<crate::pq::PqGossipKeypair>> {
+		self.pq_gossip_keypair.clone()
 	}
 
 	/// Returns a payment handler allowing to create and pay [BOLT 11] invoices.

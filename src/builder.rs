@@ -1258,6 +1258,18 @@ fn build_with_store_internal(
 	} else {
 		None
 	};
+	let pq_gossip_keypair = if effective_pq_p2p_config.is_pq_enabled() {
+		Some(Arc::new(
+			crate::pq::derive_node_gossip_shrincs_keypair(
+				&seed_bytes,
+				config.network,
+				Arc::new(crate::pq::StatelessShrincsCounterStore),
+			)
+			.map_err(|_| BuildError::WalletSetupFailed)?,
+		))
+	} else {
+		None
+	};
 
 	if let Err(err) = may_announce_channel(&config) {
 		if config.announcement_addresses.is_some() {
@@ -2136,6 +2148,7 @@ fn build_with_store_internal(
 		async_payments_role,
 		pq_p2p_config: effective_pq_p2p_config,
 		pq_transport_keypair,
+		pq_gossip_keypair,
 	})
 }
 
@@ -2719,13 +2732,15 @@ mod tests {
 			assert_eq!(node.pq_p2p_config(), PqP2pConfig::default());
 			assert!(node.pq_mlkem_pubkey().is_none());
 			assert!(node.pq_node_announcement_tlv().is_none());
+			assert!(node.pq_gossip_pubkey().is_none());
+			assert!(node.pq_gossip_node_tlv().is_none());
 		}
 
 		// Signet (SHRINCSnet) accepts PQ P2P/onion and derives a deterministic ML-KEM-768 key.
 		let dir = TestTempDir::new("pq-p2p-signet");
 		let kv_store: Arc<DynStore> = Arc::new(InMemoryStore::new());
 		let seed = [73u8; 64];
-		let first_pk = {
+		let (first_pk, first_gpk) = {
 			let mut builder = NodeBuilder::new();
 			builder.set_log_facade_logger();
 			builder.set_network(Network::Signet);
@@ -2740,10 +2755,18 @@ mod tests {
 				node.pq_node_announcement_tlv().expect("expected ML-KEM-768 node_announcement TLV");
 			let decoded = decode_mlkem768_node_tlv(&tlv).unwrap().unwrap();
 			assert_eq!(decoded.as_slice(), pk.as_slice());
-			pk
+
+			let gpk = node.pq_gossip_pubkey().expect("expected SHRINCS gossip pubkey on Signet");
+			assert_eq!(gpk.len(), 48);
+			let gtlv =
+				node.pq_gossip_node_tlv().expect("expected SHRINCS gossip node_announcement TLV");
+			let decoded_gpk =
+				crate::pq::decode_shrincs_gossip_node_tlv(&gtlv, &node.node_id()).unwrap().unwrap();
+			assert_eq!(decoded_gpk.as_slice(), gpk.as_slice());
+			(pk, gpk)
 		};
 
-		// Restarting with the same seed yields the exact same ML-KEM-768 pubkey.
+		// Restarting with the same seed yields the exact same ML-KEM-768 and gossip SHRINCS pubkeys.
 		{
 			let mut builder = NodeBuilder::new();
 			builder.set_log_facade_logger();
@@ -2752,6 +2775,7 @@ mod tests {
 			builder.set_pq_p2p_config(pq_cfg);
 			let node = builder.build_with_store(test_node_entropy(seed), kv_store).unwrap();
 			assert_eq!(node.pq_mlkem_pubkey().as_deref(), Some(first_pk.as_slice()));
+			assert_eq!(node.pq_gossip_pubkey().as_deref(), Some(first_gpk.as_slice()));
 		}
 	}
 }

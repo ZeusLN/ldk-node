@@ -26,9 +26,21 @@ use lightning::sign::pq::{PqChannelPublicKeys, ShrincsCounterStore};
 
 pub use lightning::ln::chan_utils_p2mr::{PqChannelMode, PQ_MAX_ACCEPTED_HTLCS};
 pub use lightning::ln::pq_channel::{
-	CounterpartyCloseOutcome, HolderForceCloseBundle, PqAcceptChannelMsg, PqChannelError,
-	PqChannelPhase, PqChannelReadyMsg, PqChannelState, PqClosingSignedMsg, PqCommitmentSignedMsg,
-	PqFundingCreatedMsg, PqFundingSignedMsg, PqOpenChannelMsg, PqRevokeAndAckMsg, PqWireMessage,
+	build_pq_splice_transaction, CounterpartyCloseOutcome, HolderForceCloseBundle,
+	PqAcceptChannelMsg, PqChannelError, PqChannelPhase, PqChannelReadyMsg, PqChannelState,
+	PqClosingSignedMsg, PqCommitmentSignedMsg, PqFundingCreatedMsg, PqFundingSignedMsg,
+	PqOpenChannelMsg, PqRevokeAndAckMsg, PqSpliceAckMsg, PqSpliceInitMsg, PqSpliceLockedMsg,
+	PqWireMessage, DEFAULT_SHRINCS_ROTATION_THRESHOLD, PQ_MSG_SPLICE_ACK, PQ_MSG_SPLICE_INIT,
+	PQ_MSG_SPLICE_LOCKED,
+};
+pub use lightning::ln::pq_gossip::{
+	channel_update_gossip_digest, decode_channel_update_shrincs_tlv,
+	decode_shrincs_gossip_node_tlv, encode_channel_update_shrincs_tlv,
+	encode_shrincs_gossip_node_tlv, gossip_key_binding_digest, sign_shrincs_gossip_binding,
+	verify_gossip_signature, verify_shrincs_gossip_binding, PqChannelAnnouncement, PqGossipError,
+	PqGossipKeypair, DEFAULT_GOSSIP_SHRINCS_DEPTH, GOSSIP_SHRINCS_CTX,
+	NODE_ANNOUNCEMENT_TLV_SHRINCS_GOSSIP_PK, PQ_MSG_CHANNEL_ANNOUNCEMENT, SHRINCS_GOSSIP_TLV_LEN,
+	TLV_CHANNEL_UPDATE_SHRINCS_SIG,
 };
 pub use lightning::ln::pq_onion::{
 	construct_pq_onion_packet, create_pq_onion_failure, decrypt_pq_onion_failure,
@@ -51,6 +63,72 @@ pub use lightning::sign::pq::{
 pub use lightning_types::features::{ChannelCryptoPolicy, PqNegotiationError};
 
 const MLKEM768_NODE_KEY_DOMAIN: &[u8] = b"ldk-node/pq-p2p/mlkem768-v1";
+const SHRINCS_GOSSIP_NODE_KEY_DOMAIN: &[u8] = b"ldk-node/pq-gossip/shrincs-v1";
+
+/// Stateless-only [`ShrincsCounterStore`] that always selects stateless SLH-DSA signing.
+///
+/// Used by default for low-frequency gossip announcements so node restores and restarts can
+/// never reuse a stateful SHRINCS counter.
+pub struct StatelessShrincsCounterStore;
+
+impl ShrincsCounterStore for StatelessShrincsCounterStore {
+	fn allocate_counter(
+		&self, _pubkey: &ShrincsPublicKey, _capacity: u64,
+	) -> Result<Option<u64>, ()> {
+		Ok(None)
+	}
+
+	fn remaining_stateful(&self, _pubkey: &ShrincsPublicKey, _capacity: u64) -> Option<u64> {
+		None
+	}
+}
+
+/// Deterministically derives a node's dedicated gossip SHRINCS keypair from the
+/// 64-byte node entropy seed and Bitcoin network, strictly domain-separated from
+/// both on-chain P2MR wallet keys and channel funding keys.
+pub fn derive_node_gossip_shrincs_keypair(
+	seed_bytes: &[u8; 64], network: Network, counter_store: Arc<dyn ShrincsCounterStore>,
+) -> Result<PqGossipKeypair, PqGossipError> {
+	let network_tag: &[u8] = match network {
+		Network::Bitcoin => b"bitcoin",
+		Network::Testnet => b"testnet",
+		Network::Testnet4 => b"testnet4",
+		Network::Signet => b"signet",
+		Network::Regtest => b"regtest",
+	};
+	let mut engine = Sha256::engine();
+	engine.input(SHRINCS_GOSSIP_NODE_KEY_DOMAIN);
+	engine.input(&[0x00]);
+	engine.input(network_tag);
+	engine.input(&[0x00]);
+	engine.input(seed_bytes);
+	let derived_seed = Sha256::from_engine(engine).to_byte_array();
+	PqGossipKeypair::derive_from_seed(&derived_seed, DEFAULT_GOSSIP_SHRINCS_DEPTH, counter_store)
+}
+
+/// Returns `true` when a channel's SHRINCS funding key should be rotated via a PQ splice
+/// (`funding_gen + 1`) because it is running in stateless fallback mode (`None`) or has
+/// `<= threshold` compact stateful signatures remaining.
+pub fn channel_needs_shrincs_rotation(
+	crypto_type: crate::ChannelCryptoType, shrincs_funding_remaining: Option<u64>, threshold: u64,
+) -> bool {
+	let uses_shrincs = matches!(
+		crypto_type,
+		crate::ChannelCryptoType::P2mrHybrid
+			| crate::ChannelCryptoType::P2mrMusig2
+			| crate::ChannelCryptoType::P2mrShrincs
+			| crate::ChannelCryptoType::P2mrTripleBagged
+			| crate::ChannelCryptoType::P2mrP521Shrincs
+			| crate::ChannelCryptoType::P2mrHashstoneTree
+	);
+	if !uses_shrincs {
+		return false;
+	}
+	match shrincs_funding_remaining {
+		None => true,
+		Some(rem) => rem <= threshold,
+	}
+}
 
 /// Deterministically derives a node's static FIPS 203 ML-KEM-768 keypair from the
 /// 64-byte node entropy seed and Bitcoin network, using domain-separated SHA-256.
@@ -366,5 +444,45 @@ mod tests {
 			),
 			Err(PqOnionError::RouteMissingPqOnion)
 		);
+	}
+
+	#[test]
+	fn node_gossip_shrincs_keypair_and_rotation_helper() {
+		let seed = [0x66u8; 64];
+		let store = Arc::new(StatelessShrincsCounterStore);
+		let g1 = derive_node_gossip_shrincs_keypair(&seed, Network::Signet, store.clone()).unwrap();
+		let g2 = derive_node_gossip_shrincs_keypair(&seed, Network::Signet, store.clone()).unwrap();
+		let g_regtest = derive_node_gossip_shrincs_keypair(&seed, Network::Regtest, store).unwrap();
+
+		assert_eq!(g1.pubkey(), g2.pubkey());
+		assert_ne!(g1.pubkey(), g_regtest.pubkey());
+		assert_eq!(g1.remaining_stateful(), None);
+
+		// Rotation helper checks SHRINCS-bearing modes vs stateless/classical modes.
+		assert!(!channel_needs_shrincs_rotation(
+			crate::ChannelCryptoType::P2wsh,
+			None,
+			DEFAULT_SHRINCS_ROTATION_THRESHOLD
+		));
+		assert!(!channel_needs_shrincs_rotation(
+			crate::ChannelCryptoType::P2mrEccP521,
+			None,
+			DEFAULT_SHRINCS_ROTATION_THRESHOLD
+		));
+		assert!(channel_needs_shrincs_rotation(
+			crate::ChannelCryptoType::P2mrHybrid,
+			None,
+			DEFAULT_SHRINCS_ROTATION_THRESHOLD
+		));
+		assert!(channel_needs_shrincs_rotation(
+			crate::ChannelCryptoType::P2mrTripleBagged,
+			Some(16),
+			DEFAULT_SHRINCS_ROTATION_THRESHOLD
+		));
+		assert!(!channel_needs_shrincs_rotation(
+			crate::ChannelCryptoType::P2mrTripleBagged,
+			Some(200),
+			DEFAULT_SHRINCS_ROTATION_THRESHOLD
+		));
 	}
 }
