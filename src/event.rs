@@ -15,6 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bitcoin::blockdata::locktime::absolute::LockTime;
 use bitcoin::secp256k1::PublicKey;
 use bitcoin::{Amount, OutPoint};
+use lightning::blinded_path::message::NextMessageHop;
 use lightning::events::bump_transaction::BumpTransactionEvent;
 use lightning::events::{
 	ClosureReason, Event as LdkEvent, FundingInfo, PaymentFailureReason, PaymentPurpose,
@@ -1147,10 +1148,10 @@ where
 					liquidity_source.handle_htlc_handling_failed(failure_type).await;
 				}
 			},
-			LdkEvent::SpendableOutputs { outputs, channel_id } => {
+			LdkEvent::SpendableOutputs { outputs, channel_id, counterparty_node_id } => {
 				match self
 					.output_sweeper
-					.track_spendable_outputs(outputs, channel_id, true, None)
+					.track_spendable_outputs(outputs, channel_id, counterparty_node_id, true, None)
 					.await
 				{
 					Ok(_) => return Ok(()),
@@ -1163,6 +1164,7 @@ where
 			LdkEvent::OpenChannelRequest {
 				temporary_channel_id,
 				counterparty_node_id,
+				inbound_channel_request_counter,
 				funding_satoshis,
 				channel_type,
 				channel_negotiation_type: _,
@@ -1262,7 +1264,11 @@ where
 						// now we just bump the default for all channels.
 						channel_override_config = Some(ChannelConfigOverrides {
 							handshake_overrides: Some(ChannelHandshakeConfigUpdate {
-								max_inbound_htlc_value_in_flight_percent_of_channel: Some(100),
+								announced_channel_max_inbound_htlc_value_in_flight_percentage: Some(
+									100,
+								),
+								unannounced_channel_max_inbound_htlc_value_in_flight_percentage:
+									Some(100),
 								..Default::default()
 							}),
 							update_overrides: Some(ChannelConfigUpdate {
@@ -1273,16 +1279,19 @@ where
 					}
 				}
 				let res = if allow_0conf {
-					self.channel_manager.accept_inbound_channel_from_trusted_peer_0conf(
+					self.channel_manager.accept_inbound_channel_from_trusted_peer(
 						&temporary_channel_id,
 						&counterparty_node_id,
+						inbound_channel_request_counter,
 						user_channel_id,
+						lightning::ln::channelmanager::TrustedChannelFeatures::ZeroConf,
 						channel_override_config,
 					)
 				} else {
 					self.channel_manager.accept_inbound_channel(
 						&temporary_channel_id,
 						&counterparty_node_id,
+						inbound_channel_request_counter,
 						user_channel_id,
 						channel_override_config,
 					)
@@ -1314,17 +1323,21 @@ where
 				}
 			},
 			LdkEvent::PaymentForwarded {
-				prev_channel_id,
-				next_channel_id,
-				prev_user_channel_id,
-				next_user_channel_id,
-				prev_node_id,
-				next_node_id,
+				prev_htlcs,
+				next_htlcs,
 				total_fee_earned_msat,
 				skimmed_fee_msat,
 				claim_from_onchain_tx,
 				outbound_amount_forwarded_msat,
 			} => {
+				let prev_htlc = prev_htlcs.first();
+				let next_htlc = next_htlcs.first();
+				let prev_channel_id = prev_htlc.map(|h| h.channel_id);
+				let next_channel_id = next_htlc.map(|h| h.channel_id);
+				let prev_user_channel_id = prev_htlc.and_then(|h| h.user_channel_id);
+				let next_user_channel_id = next_htlc.and_then(|h| h.user_channel_id);
+				let prev_node_id = prev_htlc.and_then(|h| h.node_id);
+				let next_node_id = next_htlc.and_then(|h| h.node_id);
 				{
 					let read_only_network_graph = self.network_graph.read_only();
 					let nodes = read_only_network_graph.nodes();
@@ -1369,7 +1382,7 @@ where
 						"Forwarded payment{}{} of {}msat, earning {}msat in fees from claiming onchain.",
 						from_prev_str,
 						to_next_str,
-						outbound_amount_forwarded_msat.unwrap_or(0),
+						outbound_amount_forwarded_msat,
 						fee_earned,
 					);
 					} else {
@@ -1378,7 +1391,7 @@ where
 							"Forwarded payment{}{} of {}msat, earning {}msat in fees.",
 							from_prev_str,
 							to_next_str,
-							outbound_amount_forwarded_msat.unwrap_or(0),
+							outbound_amount_forwarded_msat,
 							fee_earned,
 						);
 					}
@@ -1387,7 +1400,7 @@ where
 				if let Some(liquidity_source) = self.liquidity_source.as_ref() {
 					let skimmed_fee_msat = skimmed_fee_msat.unwrap_or(0);
 					liquidity_source
-						.handle_payment_forwarded(next_channel_id, skimmed_fee_msat)
+						.handle_payment_forwarded(next_channel_id, skimmed_fee_msat, &prev_htlcs)
 						.await;
 				}
 
@@ -1401,7 +1414,7 @@ where
 					total_fee_earned_msat,
 					skimmed_fee_msat,
 					claim_from_onchain_tx,
-					outbound_amount_forwarded_msat,
+					outbound_amount_forwarded_msat: Some(outbound_amount_forwarded_msat),
 				};
 				self.event_queue.add_event(event).await.map_err(|e| {
 					log_error!(self.logger, "Failed to push to event queue: {}", e);
@@ -1565,17 +1578,44 @@ where
 					},
 				};
 			},
-			LdkEvent::DiscardFunding { funding_info, .. } => {
+			LdkEvent::DiscardFunding { channel_id, funding_info } => {
 				// A funding transaction we broadcast ourselves, as for LSPS2, comes as its outpoint.
-				let funding_txid = match funding_info {
-					FundingInfo::Tx { transaction } => transaction.compute_txid(),
-					FundingInfo::OutPoint { outpoint } => outpoint.txid,
+				match funding_info {
+					FundingInfo::Tx { transaction } => {
+						self.wallet.release_discarded_funding(transaction.compute_txid());
+					},
+					FundingInfo::OutPoint { outpoint } => {
+						self.wallet.release_discarded_funding(outpoint.txid);
+					},
+					FundingInfo::Contribution { inputs, outputs } => {
+						let tx = bitcoin::Transaction {
+							version: bitcoin::transaction::Version::TWO,
+							lock_time: bitcoin::absolute::LockTime::ZERO,
+							input: vec![],
+							output: outputs
+								.into_iter()
+								.map(|script_pubkey| bitcoin::TxOut {
+									value: Amount::ZERO,
+									script_pubkey,
+								})
+								.collect(),
+						};
+						let _ = self.wallet.cancel_tx(&tx);
+						if let Some(channel) = self
+							.channel_manager
+							.list_channels()
+							.into_iter()
+							.find(|c| c.channel_id == channel_id)
+						{
+							self.wallet.release_splice_in_inputs(channel.user_channel_id, &inputs);
+						}
+					},
 				};
-				self.wallet.release_discarded_funding(funding_txid);
 			},
 			LdkEvent::HTLCIntercepted {
 				requested_next_hop_scid,
 				intercept_id,
+				inbound_amount_msat,
 				expected_outbound_amount_msat,
 				payment_hash,
 				..
@@ -1587,6 +1627,7 @@ where
 							intercept_id,
 							expected_outbound_amount_msat,
 							payment_hash,
+							inbound_amount_msat,
 						)
 						.await;
 				}
@@ -1630,13 +1671,20 @@ where
 
 				self.bump_tx_event_handler.handle_event(&bte).await;
 			},
-			LdkEvent::OnionMessageIntercepted { peer_node_id, message } => {
-				if let Some(om_mailbox) = self.om_mailbox.as_ref() {
-					om_mailbox.onion_message_intercepted(peer_node_id, message);
+			LdkEvent::OnionMessageIntercepted { next_hop, message, .. } => {
+				if let NextMessageHop::NodeId(peer_node_id) = next_hop {
+					if let Some(om_mailbox) = self.om_mailbox.as_ref() {
+						om_mailbox.onion_message_intercepted(peer_node_id, message);
+					} else {
+						log_trace!(
+							self.logger,
+							"Onion message intercepted, but no onion message mailbox available"
+						);
+					}
 				} else {
 					log_trace!(
 						self.logger,
-						"Onion message intercepted, but no onion message mailbox available"
+						"Onion message intercepted for non-NodeId hop, ignoring"
 					);
 				}
 			},
@@ -1754,7 +1802,7 @@ where
 					log_error!(self.logger, "Failed signing funding transaction");
 				},
 			},
-			LdkEvent::SplicePending {
+			LdkEvent::SpliceNegotiated {
 				channel_id,
 				user_channel_id,
 				counterparty_node_id,
@@ -1784,50 +1832,44 @@ where
 					},
 				};
 			},
-			LdkEvent::SpliceFailed {
+			LdkEvent::SpliceNegotiationFailed {
 				channel_id,
 				user_channel_id,
 				counterparty_node_id,
-				abandoned_funding_txo,
-				contributed_inputs,
-				contributed_outputs,
+				contribution,
 				..
 			} => {
-				if let Some(funding_txo) = abandoned_funding_txo {
-					log_info!(
-						self.logger,
-						"Channel {} with counterparty {} failed splice with funding_txo {}",
-						channel_id,
-						counterparty_node_id,
-						funding_txo,
-					);
-				} else {
-					log_info!(
-						self.logger,
-						"Channel {} with counterparty {} failed splice",
-						channel_id,
-						counterparty_node_id,
-					);
-				}
+				log_info!(
+					self.logger,
+					"Channel {} with counterparty {} failed splice",
+					channel_id,
+					counterparty_node_id,
+				);
 
-				let tx = bitcoin::Transaction {
-					version: bitcoin::transaction::Version::TWO,
-					lock_time: bitcoin::absolute::LockTime::ZERO,
-					input: vec![],
-					output: contributed_outputs,
-				};
-				if let Err(e) = self.wallet.cancel_tx(&tx) {
-					log_error!(self.logger, "Failed reclaiming unused addresses: {}", e);
-					return Err(ReplayEvent());
+				if let Some(failed) = contribution {
+					let c = failed.contribution();
+					let contributed_outputs: Vec<bitcoin::TxOut> =
+						c.reserved_outputs().cloned().collect();
+					let contributed_inputs: Vec<OutPoint> =
+						c.reserved_inputs().map(|i| i.outpoint()).collect();
+					let tx = bitcoin::Transaction {
+						version: bitcoin::transaction::Version::TWO,
+						lock_time: bitcoin::absolute::LockTime::ZERO,
+						input: vec![],
+						output: contributed_outputs,
+					};
+					if let Err(e) = self.wallet.cancel_tx(&tx) {
+						log_error!(self.logger, "Failed reclaiming unused addresses: {}", e);
+						return Err(ReplayEvent());
+					}
+					self.wallet.release_splice_in_inputs(user_channel_id, &contributed_inputs);
 				}
-				// The inputs we contributed aren't spent after all.
-				self.wallet.release_splice_in_inputs(user_channel_id, &contributed_inputs);
 
 				let event = Event::SpliceFailed {
 					channel_id,
 					user_channel_id: UserChannelId(user_channel_id),
 					counterparty_node_id,
-					abandoned_funding_txo,
+					abandoned_funding_txo: None,
 				};
 
 				match self.event_queue.add_event(event).await {

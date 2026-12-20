@@ -9,20 +9,19 @@ use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
 use std::ops::Deref;
-use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 use bdk_chain::spk_client::{FullScanRequest, SyncRequest};
 use bdk_wallet::descriptor::ExtendedDescriptor;
 use bdk_wallet::miniscript::descriptor::KeyMapWrapper;
+#[cfg(test)]
+use bdk_wallet::shrincs::{state::AlreadyRegistered, MemoryStateStore};
 use bdk_wallet::shrincs::{
 	FileStateStore, FileStateStoreError, KeyState as BdkShrincsKeyState,
 	PublicKey as ShrincsPublicKey, Shape as ShrincsShape, ShrincsSigner,
 	StateStore as BdkShrincsStateStore, Structure as ShrincsStructure,
 };
-#[cfg(test)]
-use bdk_wallet::shrincs::{state::AlreadyRegistered, MemoryStateStore};
 use bdk_wallet::{KeychainKind, LocalOutput, PersistedWallet, TxBuilder, Update};
 use bitcoin::address::NetworkUnchecked;
 use bitcoin::bip32::Xpriv;
@@ -34,16 +33,14 @@ use bitcoin::psbt::{self, Psbt};
 use bitcoin::secp256k1::ecdh::SharedSecret;
 use bitcoin::secp256k1::ecdsa::{RecoverableSignature, Signature};
 use bitcoin::secp256k1::{All, PublicKey, Scalar, Secp256k1, SecretKey};
+use bitcoin::transaction::Sequence;
 use bitcoin::{
 	Address, Amount, FeeRate, OutPoint, ScriptBuf, Transaction, TxOut, Txid, WPubkeyHash, Weight,
 	WitnessProgram, WitnessVersion,
 };
-use lightning::chain::chaininterface::BroadcasterInterface;
 use lightning::chain::channelmonitor::ANTI_REORG_DELAY;
-use lightning::chain::{BestBlock, Listen};
-use lightning::events::bump_transaction::{Input, Utxo, WalletSource};
+use lightning::chain::{BlockLocator, Listen};
 use lightning::ln::channelmanager::PaymentId;
-use lightning::ln::funding::FundingTxInput;
 use lightning::ln::inbound_payment::ExpandedKey;
 use lightning::ln::msgs::UnsignedGossipMessage;
 use lightning::ln::script::ShutdownScript;
@@ -52,6 +49,7 @@ use lightning::sign::{
 	PeerStorageKey, Recipient, SignerProvider, SpendableOutputDescriptor,
 };
 use lightning::util::message_signing;
+use lightning::util::wallet_utils::{ConfirmedUtxo, Input, Utxo, WalletSource};
 use lightning_invoice::RawBolt11Invoice;
 use persist::KVStoreWalletPersister;
 use rand::RngCore;
@@ -157,9 +155,7 @@ impl BdkShrincsStateStore for ShrincsStateStore {
 		match self {
 			Self::File(s) => s.resume(key, structure, next).map_err(ShrincsStateStoreError::File),
 			#[cfg(test)]
-			Self::Memory(s) => {
-				s.resume(key, structure, next).map_err(ShrincsStateStoreError::Memory)
-			},
+			Self::Memory(s) => s.resume(key, structure, next).map_err(ShrincsStateStoreError::Memory),
 		}
 	}
 }
@@ -197,9 +193,11 @@ pub(crate) struct Wallet {
 /// The inputs selected for a splice-in, with what our wallet held for it when they were selected.
 pub(crate) struct SpliceInInputs {
 	/// The inputs, all confirmed outputs of ours.
-	pub(crate) inputs: Vec<FundingTxInput>,
+	pub(crate) inputs: Vec<ConfirmedUtxo>,
 	/// What they hold together.
 	pub(crate) inputs_sats: u64,
+	/// Change output value in satoshis from the dry-run selection, if above dust.
+	pub(crate) change_value_sats: Option<u64>,
 	/// What our confirmed outputs worth more than spending them costs at the splice's fee rate
 	/// hold, these inputs included. A splice spends only confirmed funds, and only outputs worth
 	/// spending can pay for an anchor channel's fee-bumps at that fee rate.
@@ -382,9 +380,7 @@ impl Wallet {
 							ShrincsShape::Balanced => 1u64.checked_shl(structure.depth() as u32),
 							ShrincsShape::Unbalanced => Some(u64::from(structure.depth()) + 1),
 						};
-						let remaining = total
-							.map(|t| t.saturating_sub(next_counter))
-							.unwrap_or(0);
+						let remaining = total.map(|t| t.saturating_sub(next_counter)).unwrap_or(0);
 						if remaining == 0 {
 							ShrincsKeyState::Exhausted
 						} else {
@@ -441,9 +437,9 @@ impl Wallet {
 		let descriptor = locked_wallet.public_descriptor(keychain);
 		let signer = self.signer.lock().unwrap();
 		match &*signer {
-			WalletSigner::Bip84(_) => descriptor
-				.max_weight_to_satisfy()
-				.map_err(|_| Error::WalletOperationFailed),
+			WalletSigner::Bip84(_) => {
+				descriptor.max_weight_to_satisfy().map_err(|_| Error::WalletOperationFailed)
+			},
 			WalletSigner::P2mr { shrincs_signer, spend_path, .. } => match spend_path {
 				P2mrSpendPath::Ecc => {
 					if let Ok(bdk_wallet::miniscript::Descriptor::Mr(mr)) =
@@ -473,13 +469,13 @@ impl Wallet {
 					let sig_size = shrincs_signer
 						.max_next_signature_size(expected_inputs.max(1))
 						.map_err(|e| {
-							log_error!(
-								self.logger,
-								"Failed to read SHRINCS signature size from state store: {}",
-								e
-							);
-							Error::WalletOperationFailed
-						})?;
+						log_error!(
+							self.logger,
+							"Failed to read SHRINCS signature size from state store: {}",
+							e
+						);
+						Error::WalletOperationFailed
+					})?;
 					descriptor
 						.max_weight_to_satisfy_with_shrincs_sig_size(sig_size)
 						.map_err(|_| Error::WalletOperationFailed)
@@ -627,9 +623,9 @@ impl Wallet {
 		txids
 	}
 
-	pub(crate) fn current_best_block(&self) -> BestBlock {
+	pub(crate) fn current_best_block(&self) -> BlockLocator {
 		let checkpoint = self.inner.lock().unwrap().latest_checkpoint();
-		BestBlock { block_hash: checkpoint.hash(), height: checkpoint.height() }
+		BlockLocator::new(checkpoint.hash(), checkpoint.height())
 	}
 
 	pub(crate) fn apply_update(&self, update: impl Into<Update>) -> Result<(), Error> {
@@ -1042,7 +1038,8 @@ impl Wallet {
 
 			if let Some(selected) = utxos {
 				let any_p2mr = selected.iter().any(|o| p2mr.owns_outpoint(*o));
-				let all_p2mr = !selected.is_empty() && selected.iter().all(|o| p2mr.owns_outpoint(*o));
+				let all_p2mr =
+					!selected.is_empty() && selected.iter().all(|o| p2mr.owns_outpoint(*o));
 				if all_p2mr {
 					let p2mr_reserve = total_reserve.saturating_sub(primary_rest_sats);
 					return p2mr.check_funds_for_new_channel(
@@ -1177,8 +1174,7 @@ impl Wallet {
 			.map_or(u64::MAX, |f| f.to_sat());
 		let change_script = self.wallet_dry_run_change_script();
 		// Change counts toward the reserve only if it's worth spending at `fee_rate`.
-		let min_change_sats =
-			min_change_sats_with_weight(fee_rate, input_weight, &change_script);
+		let min_change_sats = min_change_sats_with_weight(fee_rate, input_weight, &change_script);
 		for _ in 0..MAX_ATTEMPTS {
 			if amount_sats < DUST_LIMIT_SATS {
 				match amount {
@@ -1252,13 +1248,11 @@ impl Wallet {
 			// and returns once there's a change output.
 			let leftover_sats = match change_sats {
 				Some(_) => 0,
-				None => fee_sats
-					.to_sat()
-					.saturating_sub(max_fee_at_rate_sats_with_weight(
-						&psbt.unsigned_tx,
-						fee_rate,
-						input_weight,
-					)),
+				None => fee_sats.to_sat().saturating_sub(max_fee_at_rate_sats_with_weight(
+					&psbt.unsigned_tx,
+					fee_rate,
+					input_weight,
+				)),
 			};
 			amount_sats = amount_sats.saturating_sub(funding_amount_step_sats(
 				wallet_spend_sats - available_sats,
@@ -1455,7 +1449,8 @@ impl Wallet {
 		let fee_rate = self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
 		let mut rest_sats = self.get_funds_for_anchor_reserve_sats_self(fee_rate);
 		if let Some(p2mr) = &self.p2mr_subwallet {
-			rest_sats = rest_sats.saturating_add(p2mr.get_funds_for_anchor_reserve_sats_self(fee_rate));
+			rest_sats =
+				rest_sats.saturating_add(p2mr.get_funds_for_anchor_reserve_sats_self(fee_rate));
 		}
 		rest_sats.saturating_sub(cur_anchor_reserve_sats)
 	}
@@ -1501,7 +1496,8 @@ impl Wallet {
 		if let Some(p2mr) = &self.p2mr_subwallet {
 			if let Some(ref selected) = utxos {
 				let any_p2mr = selected.iter().any(|o| p2mr.owns_outpoint(*o));
-				let all_p2mr = !selected.is_empty() && selected.iter().all(|o| p2mr.owns_outpoint(*o));
+				let all_p2mr =
+					!selected.is_empty() && selected.iter().all(|o| p2mr.owns_outpoint(*o));
 				if all_p2mr {
 					return p2mr.send_to_address(address, send_amount, fee_rate, utxos);
 				} else if any_p2mr {
@@ -1535,9 +1531,9 @@ impl Wallet {
 			let change_script = self.wallet_dry_run_change_script();
 			// What given UTXOs and the rest of our funds hold. Only the rest's outputs worth
 			// spending at `fee_rate` cover the anchor reserve, as for opens and splice-ins.
-			let around_utxos = utxos.as_deref().map(|utxos| {
-				funds_around_utxos_with_weight(&funds, utxos, fee_rate, input_weight)
-			});
+			let around_utxos = utxos
+				.as_deref()
+				.map(|utxos| funds_around_utxos_with_weight(&funds, utxos, fee_rate, input_weight));
 
 			// Prepare the tx_builder. We properly check the reserve requirements (again) further down.
 			let mut tx_builder = match send_amount {
@@ -1620,7 +1616,8 @@ impl Wallet {
 			};
 
 			// Configure P2MR ECC/SHRINCS fee-estimation weight before finalizing coin selection.
-			let expected_inputs = utxos.as_ref().map_or(funds.unspent.len().max(1), |u| u.len().max(1));
+			let expected_inputs =
+				utxos.as_ref().map_or(funds.unspent.len().max(1), |u| u.len().max(1));
 			self.configure_tx_builder(&mut tx_builder, expected_inputs)?;
 
 			// Spend the given UTXOs if specified, or else anything but reserved outputs.
@@ -1685,13 +1682,15 @@ impl Wallet {
 						// is the rest of our spendable funds plus the change, counting only outputs
 						// worth spending at `fee_rate`.
 						Some(ref around_utxos) => {
-							let change_sats =
-								if is_economical_input_with_weight(received, fee_rate, input_weight)
-								{
-									received.to_sat()
-								} else {
-									0
-								};
+							let change_sats = if is_economical_input_with_weight(
+								received,
+								fee_rate,
+								input_weight,
+							) {
+								received.to_sat()
+							} else {
+								0
+							};
 							let left_sats = around_utxos.rest_sats.saturating_add(change_sats);
 							if left_sats < cur_anchor_reserve_sats {
 								log_error!(self.logger,
@@ -1721,7 +1720,7 @@ impl Wallet {
 			})?
 		};
 
-		self.broadcaster.broadcast_transactions(&[&tx]);
+		self.broadcaster.broadcast_wallet_transaction(&tx);
 
 		let txid = tx.compute_txid();
 
@@ -1811,20 +1810,29 @@ impl Wallet {
 		// This transaction only picks the inputs, so send its change to a dummy script of the size
 		// of ours. Change to our wallet would reveal and mark used the next change address each
 		// time, refused splices included, eventually past the gap a restore scans.
-		tx_builder.drain_to(dry_run_change_script());
+		let dry_run_change_spk = dry_run_change_script();
+		tx_builder.drain_to(dry_run_change_spk.clone());
 		tx_builder.fee_rate(fee_rate);
 		tx_builder.exclude_unconfirmed();
 		for outpoint in &funds.reserved {
 			tx_builder.add_unspendable(*outpoint);
 		}
 
-		let (inputs, input_values_sats): (Vec<_>, Vec<_>) = tx_builder
+		let dry_run_tx = tx_builder
 			.finish()
 			.map_err(|e| {
 				log_error!(self.logger, "Failed to select confirmed UTXOs: {}", e);
 				Error::from(e)
 			})?
-			.unsigned_tx
+			.unsigned_tx;
+
+		let change_value_sats = dry_run_tx
+			.output
+			.iter()
+			.find(|o| o.script_pubkey == dry_run_change_spk)
+			.map(|o| o.value.to_sat());
+
+		let (inputs, input_values_sats): (Vec<_>, Vec<_>) = dry_run_tx
 			.input
 			.iter()
 			.filter(|txin| must_spend.iter().all(|input| input.outpoint != txin.previous_output))
@@ -1840,7 +1848,7 @@ impl Wallet {
 				let prevtx = tx_details.tx.deref().clone();
 				let vout = txin.previous_output.vout;
 				let value_sats = prevtx.output.get(vout as usize).map_or(0, |o| o.value.to_sat());
-				FundingTxInput::new_p2wpkh(prevtx, vout).map(|input| (input, value_sats))
+				ConfirmedUtxo::new_p2wpkh(prevtx, vout).map(|input| (input, value_sats))
 			})
 			.collect::<Result<Vec<_>, ()>>()
 			.map_err(|()| Error::OnchainTxCreationFailed)?
@@ -1853,6 +1861,7 @@ impl Wallet {
 		Ok(SpliceInInputs {
 			inputs,
 			inputs_sats: input_values_sats.into_iter().sum(),
+			change_value_sats,
 			economical_confirmed_sats,
 		})
 	}
@@ -1946,6 +1955,7 @@ impl Wallet {
 						},
 						satisfaction_weight: 1 /* empty script_sig */ * WITNESS_SCALE_FACTOR as u64 +
 							1 /* witness items */ + 1 /* schnorr sig len */ + 64, // schnorr sig
+						sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
 					};
 					utxos.push(utxo);
 				},
@@ -1972,6 +1982,7 @@ impl Wallet {
 							script_pubkey: ScriptBuf::new_witness_program(&witness_program),
 						},
 						satisfaction_weight,
+						sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
 					};
 					utxos.push(utxo);
 				},
@@ -2035,10 +2046,9 @@ impl Wallet {
 			for (i, txin) in psbt.unsigned_tx.input.iter().enumerate() {
 				if let Some(utxo) = locked_p2mr.get_utxo(txin.previous_output) {
 					debug_assert!(!utxo.is_spent);
-					psbt.inputs[i] =
-						locked_p2mr.get_psbt_input(utxo, None, true).map_err(|e| {
-							log_error!(self.logger, "Failed to construct P2MR PSBT input: {}", e);
-						})?;
+					psbt.inputs[i] = locked_p2mr.get_psbt_input(utxo, None, true).map_err(|e| {
+						log_error!(self.logger, "Failed to construct P2MR PSBT input: {}", e);
+					})?;
 					has_p2mr_inputs = true;
 				}
 			}
@@ -2078,10 +2088,9 @@ impl Wallet {
 			let mut has_p2mr_inputs = false;
 			for (i, txin) in psbt.unsigned_tx.input.iter().enumerate() {
 				if let Some(utxo) = locked_p2mr.get_utxo(txin.previous_output) {
-					psbt.inputs[i] =
-						locked_p2mr.get_psbt_input(utxo, None, true).map_err(|e| {
-							log_error!(self.logger, "Failed to populate P2MR PSBT input: {}", e);
-						})?;
+					psbt.inputs[i] = locked_p2mr.get_psbt_input(utxo, None, true).map_err(|e| {
+						log_error!(self.logger, "Failed to populate P2MR PSBT input: {}", e);
+					})?;
 					has_p2mr_inputs = true;
 				}
 			}
@@ -2158,30 +2167,46 @@ impl Listen for Wallet {
 		};
 	}
 
-	fn blocks_disconnected(&self, _fork_point_block: BestBlock) {
+	fn blocks_disconnected(&self, _fork_point_block: BlockLocator) {
 		// This is a no-op as we don't have to tell BDK about disconnections. According to the BDK
 		// team, it's sufficient in case of a reorg to always connect blocks starting from the last
 		// point of disagreement.
 	}
 }
 
+impl Wallet {
+	fn get_prevtx_inner(&self, outpoint: OutPoint) -> Result<Transaction, ()> {
+		if let Some(tx_node) = self.inner.lock().unwrap().get_tx(outpoint.txid) {
+			return Ok(tx_node.tx_node.tx.deref().clone());
+		}
+		if let Some(p2mr) = &self.p2mr_subwallet {
+			return p2mr.get_prevtx_inner(outpoint);
+		}
+		Err(())
+	}
+}
+
 impl WalletSource for Wallet {
 	fn list_confirmed_utxos<'a>(
 		&'a self,
-	) -> Pin<Box<dyn Future<Output = Result<Vec<Utxo>, ()>> + Send + 'a>> {
-		Box::pin(async move { self.list_confirmed_utxos_inner() })
+	) -> impl Future<Output = Result<Vec<Utxo>, ()>> + Send + 'a {
+		async move { self.list_confirmed_utxos_inner() }
 	}
 
-	fn get_change_script<'a>(
-		&'a self,
-	) -> Pin<Box<dyn Future<Output = Result<ScriptBuf, ()>> + Send + 'a>> {
-		Box::pin(async move { self.get_change_script_inner() })
+	fn get_prevtx<'a>(
+		&'a self, outpoint: OutPoint,
+	) -> impl Future<Output = Result<Transaction, ()>> + Send + 'a {
+		async move { self.get_prevtx_inner(outpoint) }
+	}
+
+	fn get_change_script<'a>(&'a self) -> impl Future<Output = Result<ScriptBuf, ()>> + Send + 'a {
+		async move { self.get_change_script_inner() }
 	}
 
 	fn sign_psbt<'a>(
 		&'a self, psbt: Psbt,
-	) -> Pin<Box<dyn Future<Output = Result<Transaction, ()>> + Send + 'a>> {
-		Box::pin(async move { self.sign_psbt_inner(psbt) })
+	) -> impl Future<Output = Result<Transaction, ()>> + Send + 'a {
+		async move { self.sign_psbt_inner(psbt) }
 	}
 }
 
@@ -2221,7 +2246,7 @@ impl WalletKeysManager {
 		Self { inner, wallet, logger, static_payment_key, secp_ctx }
 	}
 
-	pub fn sign_message(&self, msg: &[u8]) -> String {
+	pub fn sign_message(&self, msg: &[u8]) -> Result<String, ()> {
 		message_signing::sign(msg, &self.inner.get_node_secret_key())
 	}
 
@@ -2374,10 +2399,10 @@ impl SignerProvider for WalletKeysManager {
 impl ChangeDestinationSource for WalletKeysManager {
 	fn get_change_destination_script<'a>(
 		&'a self,
-	) -> Pin<Box<dyn Future<Output = Result<ScriptBuf, ()>> + Send + 'a>> {
+	) -> impl Future<Output = Result<ScriptBuf, ()>> + Send + 'a {
 		let wallet = Arc::clone(&self.wallet);
 		let logger = Arc::clone(&self.logger);
-		Box::pin(async move {
+		async move {
 			wallet
 				.get_new_internal_address()
 				.map_err(|e| {
@@ -2385,7 +2410,7 @@ impl ChangeDestinationSource for WalletKeysManager {
 				})
 				.map(|addr| addr.script_pubkey())
 				.map_err(|_| ())
-		})
+		}
 	}
 }
 
@@ -2473,12 +2498,8 @@ fn funding_amount_step_sats(
 	}
 }
 
-fn is_economical_input_with_weight(
-	value: Amount, fee_rate: FeeRate, input_weight_wu: u64,
-) -> bool {
-	fee_rate
-		.fee_wu(Weight::from_wu(input_weight_wu))
-		.is_some_and(|spend_cost| value > spend_cost)
+fn is_economical_input_with_weight(value: Amount, fee_rate: FeeRate, input_weight_wu: u64) -> bool {
+	fee_rate.fee_wu(Weight::from_wu(input_weight_wu)).is_some_and(|spend_cost| value > spend_cost)
 }
 
 fn max_fee_at_rate_sats_with_weight(
@@ -2564,7 +2585,7 @@ mod tests {
 		Amount, BlockHash, FeeRate, Network, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, Txid,
 		WScriptHash,
 	};
-	use lightning::events::bump_transaction::Input;
+	use lightning::util::wallet_utils::Input;
 
 	use super::persist::KVStoreWalletPersister;
 	use super::{
@@ -2594,12 +2615,10 @@ mod tests {
 		use bdk_wallet::miniscript::descriptor::KeyMapWrapper;
 
 		let secp = bitcoin::secp256k1::Secp256k1::new();
-		let (ext_desc, mut keymap) = EXTERNAL_DESCRIPTOR
-			.into_wallet_descriptor(&secp, bitcoin::NetworkKind::Test)
-			.unwrap();
-		let (int_desc, int_keymap) = INTERNAL_DESCRIPTOR
-			.into_wallet_descriptor(&secp, bitcoin::NetworkKind::Test)
-			.unwrap();
+		let (ext_desc, mut keymap) =
+			EXTERNAL_DESCRIPTOR.into_wallet_descriptor(&secp, bitcoin::NetworkKind::Test).unwrap();
+		let (int_desc, int_keymap) =
+			INTERNAL_DESCRIPTOR.into_wallet_descriptor(&secp, bitcoin::NetworkKind::Test).unwrap();
 		keymap.extend(int_keymap);
 		let signer = super::WalletSigner::Bip84(KeyMapWrapper::from(keymap));
 		let bdk_wallet = bdk_wallet::Wallet::create(ext_desc, int_desc)
@@ -3005,11 +3024,11 @@ mod tests {
 	) -> (Wallet, bdk_wallet::shrincs::PublicKey, bdk_wallet::shrincs::Structure) {
 		use std::str::FromStr;
 
+		use crate::config::P2mrDescriptorPolicy;
 		use bdk_wallet::shrincs::{
 			MemoryStateStore, ShrincsSigner, StateStore as _, Structure as ShrincsStructure,
 		};
 		use bitcoin::bip32::{DerivationPath, Xpriv, Xpub};
-		use crate::config::P2mrDescriptorPolicy;
 
 		let logger = Arc::new(Logger::new_log_facade());
 		let config = Arc::new(Config { network: Network::Regtest, ..Default::default() });
@@ -3178,9 +3197,9 @@ mod tests {
 
 	#[tokio::test]
 	async fn p2mr_ecc_and_shrincs_stateful_spends_verify_and_advance_counter() {
+		use crate::config::{P2mrSpendPath, ShrincsKeyState};
 		use bdk_wallet::p2mr::verify_p2mr_input;
 		use bdk_wallet::shrincs::{counter_of, STATELESS_SIGNATURE_SIZE};
-		use crate::config::{P2mrSpendPath, ShrincsKeyState};
 
 		let (wallet, shrincs_pk, structure) = new_p2mr_test_wallet(true, P2mrSpendPath::Ecc, 4);
 		let coin1 = fund_wallet(&wallet, 100_000, 1);
@@ -3260,9 +3279,9 @@ mod tests {
 
 	#[tokio::test]
 	async fn p2mr_unregistered_key_falls_back_to_stateless_shrincs_signature() {
+		use crate::config::{P2mrSpendPath, ShrincsKeyState};
 		use bdk_wallet::p2mr::verify_p2mr_input;
 		use bdk_wallet::shrincs::{SignatureKind, STATELESS_SIGNATURE_SIZE};
-		use crate::config::{P2mrSpendPath, ShrincsKeyState};
 
 		// register_fresh = false simulates a restored wallet with no local counter state.
 		let (wallet, shrincs_pk, _) = new_p2mr_test_wallet(false, P2mrSpendPath::Shrincs, 4);
@@ -3294,9 +3313,9 @@ mod tests {
 
 	#[test]
 	fn p2mr_channel_funding_transaction_retains_reserve_and_verifies() {
+		use crate::config::{P2mrSpendPath, ShrincsKeyState};
 		use bdk_wallet::p2mr::verify_p2mr_input;
 		use bdk_wallet::shrincs::counter_of;
-		use crate::config::{P2mrSpendPath, ShrincsKeyState};
 
 		let (wallet, _, structure) = new_p2mr_test_wallet(true, P2mrSpendPath::Shrincs, 4);
 		let coin = fund_wallet(&wallet, 200_000, 1);
@@ -3335,9 +3354,9 @@ mod tests {
 
 	#[tokio::test]
 	async fn p2mr_hybrid_double_bagged_spends_require_both_ecc_and_shrincs() {
+		use crate::config::{P2mrDescriptorPolicy, P2mrSpendPath, ShrincsKeyState};
 		use bdk_wallet::p2mr::verify_p2mr_input;
 		use bdk_wallet::shrincs::{counter_of, SignatureKind, STATELESS_SIGNATURE_SIZE};
-		use crate::config::{P2mrDescriptorPolicy, P2mrSpendPath, ShrincsKeyState};
 
 		// 1. Stateful double-bagged hybrid wallet: single-leaf multi_mr(2, ecc, shrincs).
 		let (wallet, shrincs_pk, structure) = new_p2mr_test_wallet_with_policy(
@@ -3371,7 +3390,8 @@ mod tests {
 			.unwrap();
 		let tx = wallet.broadcaster.get_broadcast_queue().await.try_recv().unwrap().remove(0);
 		let prevouts = prevouts_for_tx(&wallet, &tx);
-		let spend = verify_p2mr_input(&tx, 0, &prevouts).expect("double-bagged hybrid spend verifies");
+		let spend =
+			verify_p2mr_input(&tx, 0, &prevouts).expect("double-bagged hybrid spend verifies");
 		// Single-leaf control block is 1 byte (0xc1, depth 0), and witness has 4 items:
 		// [shrincs_sig, ecc_sig, leaf_script, control_block].
 		let witness_items: Vec<&[u8]> = tx.input[0].witness.iter().collect();

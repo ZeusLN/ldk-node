@@ -12,7 +12,6 @@ use std::ops::Deref;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use bitcoin::hashes::{sha256, Hash};
 use bitcoin::secp256k1::{PublicKey, Secp256k1};
 use bitcoin::Transaction;
 use chrono::Utc;
@@ -43,7 +42,6 @@ use rand::Rng;
 use tokio::sync::oneshot;
 
 use crate::builder::BuildError;
-use crate::chain::ChainSource;
 use crate::connection::ConnectionManager;
 use crate::logger::{log_debug, log_error, log_info, LdkLogger, Logger};
 use crate::runtime::Runtime;
@@ -182,7 +180,6 @@ where
 	wallet: Arc<Wallet>,
 	channel_manager: Arc<ChannelManager>,
 	keys_manager: Arc<KeysManager>,
-	chain_source: Arc<ChainSource>,
 	tx_broadcaster: Arc<Broadcaster>,
 	kv_store: Arc<DynStore>,
 	config: Arc<Config>,
@@ -195,8 +192,7 @@ where
 {
 	pub(crate) fn new(
 		wallet: Arc<Wallet>, channel_manager: Arc<ChannelManager>, keys_manager: Arc<KeysManager>,
-		chain_source: Arc<ChainSource>, tx_broadcaster: Arc<Broadcaster>, kv_store: Arc<DynStore>,
-		config: Arc<Config>, logger: L,
+		tx_broadcaster: Arc<Broadcaster>, kv_store: Arc<DynStore>, config: Arc<Config>, logger: L,
 	) -> Self {
 		let lsps1_client = None;
 		let lsps2_client = None;
@@ -210,7 +206,6 @@ where
 			wallet,
 			channel_manager,
 			keys_manager,
-			chain_source,
 			tx_broadcaster,
 			kv_store,
 			config,
@@ -287,7 +282,13 @@ where
 			let lsps2_service_config = Some(s.ldk_service_config.clone());
 			let lsps5_service_config = None;
 			let advertise_service = s.service_config.advertise_service;
-			LiquidityServiceConfig { lsps2_service_config, lsps5_service_config, advertise_service }
+			LiquidityServiceConfig {
+				lsps1_service_config: None,
+				lsps2_service_config,
+				lsps5_service_config,
+				lsps7_service_config: None,
+				advertise_service,
+			}
 		});
 
 		let lsps1_client_config = self.lsps1_client.as_ref().map(|s| s.ldk_client_config.clone());
@@ -306,8 +307,6 @@ where
 				Arc::clone(&self.keys_manager),
 				Arc::clone(&self.keys_manager),
 				Arc::clone(&self.channel_manager),
-				Some(Arc::clone(&self.chain_source)),
-				None,
 				Arc::clone(&self.kv_store),
 				Arc::clone(&self.tx_broadcaster),
 				liquidity_service_config,
@@ -756,6 +755,7 @@ where
 				opening_fee_msat: _,
 				user_channel_id,
 				intercept_scid: _,
+				max_client_to_self_delay: _,
 			}) => {
 				if self.liquidity_manager.lsps2_service_handler().is_none() {
 					log_error!(self.logger, "Failed to handle LSPS2ServiceEvent as LSPS2 liquidity service was not configured.",);
@@ -838,7 +838,7 @@ where
 				debug_assert_eq!(
 					config
 						.channel_handshake_config
-						.max_inbound_htlc_value_in_flight_percent_of_channel,
+						.unannounced_channel_max_inbound_htlc_value_in_flight_percentage,
 					100
 				);
 				debug_assert!(config.accept_forwards_to_priv_channels);
@@ -1055,6 +1055,7 @@ where
 				new_channel_expiry_block,
 				payment,
 				channel,
+				..
 			}) => {
 				if let Some(lsps7_client) = self.lsps7_client.as_ref() {
 					if counterparty_node_id != lsps7_client.lsp_node_id {
@@ -1117,6 +1118,7 @@ where
 				new_channel_expiry_block,
 				payment,
 				channel,
+				..
 			}) => {
 				if let Some(lsps7_client) = self.lsps7_client.as_ref() {
 					if counterparty_node_id != lsps7_client.lsp_node_id {
@@ -1658,13 +1660,14 @@ where
 		let min_final_cltv_expiry_delta = MIN_FINAL_CLTV_EXPIRY_DELTA + 2;
 		let (payment_hash, payment_secret) = match payment_hash {
 			Some(payment_hash) => {
-				let payment_secret = self
+				let (payment_secret, _) = self
 					.channel_manager
 					.create_inbound_payment_for_hash(
 						payment_hash,
 						amount_msat,
 						expiry_secs,
 						Some(min_final_cltv_expiry_delta),
+						None,
 					)
 					.map_err(|e| {
 						log_error!(self.logger, "Failed to register inbound payment: {:?}", e);
@@ -1672,13 +1675,21 @@ where
 					})?;
 				(payment_hash, payment_secret)
 			},
-			None => self
-				.channel_manager
-				.create_inbound_payment(amount_msat, expiry_secs, Some(min_final_cltv_expiry_delta))
-				.map_err(|e| {
-					log_error!(self.logger, "Failed to register inbound payment: {:?}", e);
-					Error::InvoiceCreationFailed
-				})?,
+			None => {
+				let (payment_hash, payment_secret, _) = self
+					.channel_manager
+					.create_inbound_payment(
+						amount_msat,
+						expiry_secs,
+						Some(min_final_cltv_expiry_delta),
+						None,
+					)
+					.map_err(|e| {
+						log_error!(self.logger, "Failed to register inbound payment: {:?}", e);
+						Error::InvoiceCreationFailed
+					})?;
+				(payment_hash, payment_secret)
+			},
 		};
 
 		let route_hint = RouteHint(vec![RouteHintHop {
@@ -1689,11 +1700,6 @@ where
 			htlc_minimum_msat: None,
 			htlc_maximum_msat: None,
 		}]);
-
-		let payment_hash = sha256::Hash::from_slice(&payment_hash.0).map_err(|e| {
-			log_error!(self.logger, "Invalid payment hash: {:?}", e);
-			Error::InvoiceCreationFailed
-		})?;
 
 		let currency = self.config.network.into();
 		let mut invoice_builder = InvoiceBuilder::new(currency)
@@ -1739,7 +1745,7 @@ where
 
 	pub(crate) async fn handle_htlc_intercepted(
 		&self, intercept_scid: u64, intercept_id: InterceptId, expected_outbound_amount_msat: u64,
-		payment_hash: PaymentHash,
+		payment_hash: PaymentHash, inbound_amount_msat: u64,
 	) {
 		if let Some(lsps2_service_handler) = self.liquidity_manager.lsps2_service_handler() {
 			if let Err(e) = lsps2_service_handler
@@ -1748,6 +1754,7 @@ where
 					intercept_id,
 					expected_outbound_amount_msat,
 					payment_hash,
+					inbound_amount_msat,
 				)
 				.await
 			{
@@ -1774,11 +1781,13 @@ where
 
 	pub(crate) async fn handle_payment_forwarded(
 		&self, next_channel_id: Option<ChannelId>, skimmed_fee_msat: u64,
+		prev_htlcs: &[lightning::events::InboundHTLCLocator],
 	) {
 		if let Some(next_channel_id) = next_channel_id {
 			if let Some(lsps2_service_handler) = self.liquidity_manager.lsps2_service_handler() {
-				if let Err(e) =
-					lsps2_service_handler.payment_forwarded(next_channel_id, skimmed_fee_msat).await
+				if let Err(e) = lsps2_service_handler
+					.payment_forwarded(next_channel_id, skimmed_fee_msat, prev_htlcs)
+					.await
 				{
 					log_error!(
 						self.logger,

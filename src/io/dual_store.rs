@@ -51,7 +51,6 @@
 
 use std::collections::HashSet;
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -719,30 +718,30 @@ impl KVStoreSync for DualStore {
 impl KVStore for DualStore {
 	fn read(
 		&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
-	) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, io::Error>> + Send>> {
+	) -> impl Future<Output = Result<Vec<u8>, io::Error>> + Send + 'static {
 		let result = KVStoreSync::read(self, primary_namespace, secondary_namespace, key);
-		Box::pin(async move { result })
+		async move { result }
 	}
 
 	fn write(
 		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
-	) -> Pin<Box<dyn Future<Output = Result<(), io::Error>> + Send>> {
+	) -> impl Future<Output = Result<(), io::Error>> + Send + 'static {
 		let result = KVStoreSync::write(self, primary_namespace, secondary_namespace, key, buf);
-		Box::pin(async move { result })
+		async move { result }
 	}
 
 	fn remove(
 		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
-	) -> Pin<Box<dyn Future<Output = Result<(), io::Error>> + Send>> {
+	) -> impl Future<Output = Result<(), io::Error>> + Send + 'static {
 		let result = KVStoreSync::remove(self, primary_namespace, secondary_namespace, key, lazy);
-		Box::pin(async move { result })
+		async move { result }
 	}
 
 	fn list(
 		&self, primary_namespace: &str, secondary_namespace: &str,
-	) -> Pin<Box<dyn Future<Output = Result<Vec<String>, io::Error>> + Send>> {
+	) -> impl Future<Output = Result<Vec<String>, io::Error>> + Send + 'static {
 		let result = KVStoreSync::list(self, primary_namespace, secondary_namespace);
-		Box::pin(async move { result })
+		async move { result }
 	}
 }
 

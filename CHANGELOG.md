@@ -1,5 +1,18 @@
 # Pending
 
+## Breaking Changes (0.8.0)
+- `Node::sign_message` is now fallible (`Result<String, NodeError>` in Rust and `[Throws=NodeError]`
+  in UniFFI bindings, returning `NodeError::MessageSigningFailed` on refusal), matching upstream
+  LDK 0.3's gossip-replay protection. Rust, Swift, Kotlin, and Python callers must update to handle
+  errors from `sign_message`. (#25)
+- `LSPS1PaymentState` adds the `Hold` variant from `lightning-liquidity 0.3.0-rc5`. Exhaustive
+  `match`, `switch`, and `when` statements over `LSPS1PaymentState` and `NodeError` must handle
+  the new `Hold` and `MessageSigningFailed` variants. (#25)
+- `ChannelDetails` adds four fields for post-quantum channel metadata (`channel_crypto_type`,
+  `is_truc`, `funding_gen`, and `shrincs_funding_remaining`) alongside the new `ChannelCryptoType`
+  enum. Python and Kotlin binding package versions are bumped from `0.7.1` to `0.8.0` (matching
+  `Cargo.toml` `0.8.0+git`), and `LDKNode.swift` bindings are regenerated. (#25)
+
 ## Feature and API updates
 - `Node::splice_in` and `Node::splice_out` now take an optional `min_fee_rate`. If set, it is
   used as the feerate for our contribution to the splice transaction instead of a feerate estimate
