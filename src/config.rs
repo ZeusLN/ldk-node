@@ -16,7 +16,8 @@ use lightning::ln::msgs::SocketAddress;
 use lightning::routing::gossip::NodeAlias;
 use lightning::routing::router::RouteParametersConfig;
 use lightning::util::config::{
-	ChannelConfig as LdkChannelConfig, MaxDustHTLCExposure as LdkMaxDustHTLCExposure, UserConfig,
+	ChannelConfig as LdkChannelConfig, ChannelConfigUpdate,
+	MaxDustHTLCExposure as LdkMaxDustHTLCExposure, UserConfig,
 };
 
 use crate::logger::LogLevel;
@@ -439,7 +440,6 @@ pub(crate) fn default_user_config(config: &Config) -> UserConfig {
 	// will mostly be relevant for inbound channels.
 	let mut user_config = UserConfig::default();
 	user_config.channel_handshake_limits.force_announced_channel_preference = false;
-	user_config.manually_accept_inbound_channels = true;
 	user_config.channel_handshake_config.negotiate_anchors_zero_fee_htlc_tx =
 		config.anchor_channels_config.is_some();
 	user_config.reject_inbound_splices = false;
@@ -595,16 +595,29 @@ impl From<LdkChannelConfig> for ChannelConfig {
 	}
 }
 
-impl From<ChannelConfig> for LdkChannelConfig {
+impl From<ChannelConfig> for ChannelConfigUpdate {
 	fn from(value: ChannelConfig) -> Self {
 		Self {
-			forwarding_fee_proportional_millionths: value.forwarding_fee_proportional_millionths,
-			forwarding_fee_base_msat: value.forwarding_fee_base_msat,
-			cltv_expiry_delta: value.cltv_expiry_delta,
-			max_dust_htlc_exposure: value.max_dust_htlc_exposure.into(),
-			force_close_avoidance_max_fee_satoshis: value.force_close_avoidance_max_fee_satoshis,
-			accept_underpaying_htlcs: value.accept_underpaying_htlcs,
+			forwarding_fee_proportional_millionths: Some(
+				value.forwarding_fee_proportional_millionths,
+			),
+			forwarding_fee_base_msat: Some(value.forwarding_fee_base_msat),
+			cltv_expiry_delta: Some(value.cltv_expiry_delta),
+			max_dust_htlc_exposure_msat: Some(value.max_dust_htlc_exposure.into()),
+			force_close_avoidance_max_fee_satoshis: Some(
+				value.force_close_avoidance_max_fee_satoshis,
+			),
+			accept_underpaying_htlcs: Some(value.accept_underpaying_htlcs),
+			..Default::default()
 		}
+	}
+}
+
+impl From<ChannelConfig> for LdkChannelConfig {
+	fn from(value: ChannelConfig) -> Self {
+		let mut config = LdkChannelConfig::default();
+		config.apply(&value.into());
+		config
 	}
 }
 

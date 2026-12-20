@@ -1,0 +1,269 @@
+// This file is Copyright its original authors, visible in version control history.
+//
+// This file is licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+// http://www.apache.org/licenses/LICENSE-2.0> or the MIT license <LICENSE-MIT or
+// http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
+// accordance with one or both of these licenses.
+
+//! Post-quantum Hashcover P2MR channel integration for `ldk-node`.
+//!
+//! Bridges `lightning::ln::pq_channel` and `lightning::sign::pq` with `bdk-hashcover`'s
+//! local-only [`bdk_wallet::shrincs::FileStateStore`] (`<storage_dir_path>/shrincs_state`,
+//! never synced to VSS) so channel SHRINCS signing counters are persisted atomically before
+//! signing and safely fall back to stateless (`5,777 B`) signatures on restore.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use bdk_wallet::shrincs::{
+	FileStateStore, KeyState, PublicKey as BdkShrincsPk, StateStore as BdkStateStore, Structure,
+};
+use lightning::ln::chan_utils_p2mr::ShrincsPublicKey;
+use lightning::sign::pq::{PqChannelPublicKeys, ShrincsCounterStore};
+
+pub use lightning::ln::chan_utils_p2mr::{PqChannelMode, PQ_MAX_ACCEPTED_HTLCS};
+pub use lightning::ln::pq_channel::{
+	CounterpartyCloseOutcome, HolderForceCloseBundle, PqAcceptChannelMsg, PqChannelError,
+	PqChannelPhase, PqChannelReadyMsg, PqChannelState, PqClosingSignedMsg, PqCommitmentSignedMsg,
+	PqFundingCreatedMsg, PqFundingSignedMsg, PqOpenChannelMsg, PqRevokeAndAckMsg, PqWireMessage,
+};
+pub use lightning::sign::pq::{
+	InMemoryPqChannelSigner, PqChannelSigner, PqRole, DEFAULT_SHRINCS_TREE_DEPTH,
+};
+pub use lightning_types::features::{ChannelCryptoPolicy, PqNegotiationError};
+
+/// Local-only durable [`ShrincsCounterStore`] backed by `bdk_wallet::shrincs::FileStateStore`
+/// in `<storage_dir_path>/shrincs_state` (never synced to VSS).
+///
+/// Any SHRINCS key not registered in this local store (for example, after restoring a wallet
+/// from seed on a new device) automatically returns `Ok(None)`, triggering the stateless
+/// (`5,777 B`) SLH-DSA signing path without risking stateful counter reuse.
+pub struct FileShrincsCounterStore {
+	inner: Mutex<FileStateStore>,
+}
+
+impl FileShrincsCounterStore {
+	/// Opens or creates the local SHRINCS counter store directory.
+	pub fn open(dir: &Path) -> Result<Self, std::io::Error> {
+		let store = FileStateStore::open(dir)
+			.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+		Ok(Self { inner: Mutex::new(store) })
+	}
+
+	/// Registers a newly generated SHRINCS key at counter `0`.
+	///
+	/// Must ONLY be called for brand-new keys generated locally, never on restored keys.
+	pub fn register_fresh_key(&self, pubkey: &ShrincsPublicKey) -> Result<(), ()> {
+		let pk = BdkShrincsPk::from_bytes(*pubkey);
+		let mut guard = self.inner.lock().map_err(|_| ())?;
+		if guard.state(&pk).map_err(|_| ())?.is_none() {
+			guard.register(&pk).map_err(|_| ())?;
+		}
+		Ok(())
+	}
+
+	/// Registers all 5 role keys of a freshly opened PQ channel.
+	pub fn register_fresh_channel_keys(&self, keys: &PqChannelPublicKeys) -> Result<(), ()> {
+		self.register_fresh_key(&keys.funding_shrincs)?;
+		self.register_fresh_key(&keys.htlc_shrincs)?;
+		self.register_fresh_key(&keys.delayed_payment_shrincs)?;
+		self.register_fresh_key(&keys.payment_shrincs)?;
+		self.register_fresh_key(&keys.revocation_shrincs)?;
+		Ok(())
+	}
+
+	fn structure_for_capacity(capacity: u64) -> Option<Structure> {
+		if capacity == 0 || !capacity.is_power_of_two() {
+			return None;
+		}
+		let depth = capacity.trailing_zeros() as u8;
+		Structure::balanced(depth).ok()
+	}
+}
+
+impl ShrincsCounterStore for FileShrincsCounterStore {
+	fn allocate_counter(
+		&self, pubkey: &ShrincsPublicKey, capacity: u64,
+	) -> Result<Option<u64>, ()> {
+		let structure = Self::structure_for_capacity(capacity).ok_or(())?;
+		let pk = BdkShrincsPk::from_bytes(*pubkey);
+		let mut guard = self.inner.lock().map_err(|_| ())?;
+		guard.reserve(&pk, structure).map_err(|_| ())
+	}
+
+	fn remaining_stateful(&self, pubkey: &ShrincsPublicKey, capacity: u64) -> Option<u64> {
+		let pk = BdkShrincsPk::from_bytes(*pubkey);
+		let guard = self.inner.lock().ok()?;
+		match guard.state(&pk).ok()? {
+			Some(KeyState::Next(next)) => Some(capacity.saturating_sub(next)),
+			Some(KeyState::Exhausted) => Some(0),
+			None => None,
+		}
+	}
+}
+
+/// Opens the node's local-only SHRINCS counter store at `<storage_dir_path>/shrincs_state`.
+pub fn open_local_shrincs_counter_store(
+	storage_dir_path: &Path,
+) -> Result<Arc<FileShrincsCounterStore>, std::io::Error> {
+	let state_dir = storage_dir_path.join("shrincs_state");
+	FileShrincsCounterStore::open(&state_dir).map(Arc::new)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use bitcoin::hashes::sha256::Hash as Sha256;
+	use bitcoin::hashes::Hash;
+	use bitcoin::OutPoint;
+	use lightning::ln::types::ChannelId;
+	use lightning_types::features::{ChannelCryptoType as LdkCryptoType, InitFeatures};
+	use lightning_types::payment::{PaymentHash, PaymentPreimage};
+
+	fn temp_dir(label: &str) -> std::path::PathBuf {
+		let dir = std::env::temp_dir().join(format!(
+			"ldk-node-pq-test-{}-{}-{}",
+			label,
+			std::process::id(),
+			std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+		));
+		std::fs::create_dir_all(&dir).unwrap();
+		dir
+	}
+
+	fn pq_init() -> InitFeatures {
+		let mut f = InitFeatures::empty();
+		f.set_p2mr_hashcover_hybrid_optional();
+		f.set_p2mr_hashcover_shrincs_optional();
+		f.set_anchor_zero_fee_commitments_optional();
+		f
+	}
+
+	#[test]
+	fn file_shrincs_counter_store_persists_counters_and_falls_back_stateless_on_restore() {
+		let dir_a = temp_dir("alice");
+		let dir_b = temp_dir("bob");
+		let dir_restore = temp_dir("alice-restored");
+
+		let store_a = open_local_shrincs_counter_store(&dir_a).unwrap();
+		let store_b = open_local_shrincs_counter_store(&dir_b).unwrap();
+
+		let signer_a = InMemoryPqChannelSigner::new_with_depth(
+			[0x31; 32],
+			PqChannelMode::Hybrid,
+			3,
+			0,
+			store_a.clone(),
+		)
+		.unwrap();
+		let signer_b = InMemoryPqChannelSigner::new_with_depth(
+			[0x32; 32],
+			PqChannelMode::Hybrid,
+			3,
+			0,
+			store_b.clone(),
+		)
+		.unwrap();
+
+		store_a.register_fresh_channel_keys(signer_a.pubkeys()).unwrap();
+		store_b.register_fresh_channel_keys(signer_b.pubkeys()).unwrap();
+
+		let init = pq_init();
+		let (mut alice, open) = PqChannelState::new_outbound(
+			ChannelId([0xcc; 32]),
+			ChannelCryptoPolicy::PqHybridOnly,
+			&init,
+			&init,
+			500_000,
+			50_000_000,
+			546,
+			144,
+			44,
+			signer_a,
+		)
+		.unwrap();
+		let (mut bob, accept) =
+			PqChannelState::accept_inbound(&open, 546, 144, 44, signer_b).unwrap();
+		alice.receive_accept(&accept).unwrap();
+
+		let outpoint = OutPoint { txid: bitcoin::Txid::from_slice(&[0x44; 32]).unwrap(), vout: 0 };
+		let fc = alice.create_funding(outpoint).unwrap();
+		let fs = bob.receive_funding_created(&fc).unwrap();
+		alice.receive_funding_signed(&fs).unwrap();
+		let ra = alice.build_channel_ready().unwrap();
+		let rb = bob.build_channel_ready().unwrap();
+		alice.receive_channel_ready(&rb).unwrap();
+		bob.receive_channel_ready(&ra).unwrap();
+
+		assert_eq!(alice.channel_crypto_type(), LdkCryptoType::P2mrHybrid);
+		assert_eq!(alice.shrincs_funding_remaining(), Some(7));
+
+		// Perform an HTLC update + revocation and verify counter persisted across reopen.
+		let preimage = PaymentPreimage([0x55; 32]);
+		let hash = PaymentHash(*Sha256::hash(&preimage.0).as_byte_array());
+		alice.add_htlc(true, 20_000_000, hash, 500_000).unwrap();
+		bob.add_htlc(true, 20_000_000, hash, 500_000).unwrap();
+		let cs = alice.sign_next_remote_commitment().unwrap();
+		let raa = bob.receive_commitment_signed(&cs).unwrap();
+		alice.receive_revoke_and_ack(&raa).unwrap();
+		assert_eq!(alice.shrincs_funding_remaining(), Some(6));
+
+		// Reopening the same local dir preserves counter state (remaining == 6).
+		let reopened = open_local_shrincs_counter_store(&dir_a).unwrap();
+		assert_eq!(
+			reopened.remaining_stateful(&alice.signer.pubkeys().funding_shrincs, 8),
+			Some(6)
+		);
+
+		// Restoring the same seed on a new device without local shrincs_state falls back
+		// cleanly to stateless (remaining == None, allocates None -> 5,777 B signature).
+		let restored_store = open_local_shrincs_counter_store(&dir_restore).unwrap();
+		let restored_signer = InMemoryPqChannelSigner::new_with_depth(
+			[0x31; 32],
+			PqChannelMode::Hybrid,
+			3,
+			0,
+			restored_store,
+		)
+		.unwrap();
+		assert_eq!(restored_signer.funding_remaining(), None);
+		let stateless_sig = restored_signer
+			.sign_p2mr_input(PqRole::Funding, &[0xaa; 32], &[0xab; 32], &[0xbb; 32], false)
+			.unwrap();
+		assert!(stateless_sig.is_stateless());
+
+		// Also exercise Hashstone triple-bagged (secp256k1 + P-521 + SHRINCS) and stateless
+		// HashstoneTree normal path against the local FileStateStore.
+		let triple_signer = InMemoryPqChannelSigner::new_with_depth(
+			[0x33; 32],
+			PqChannelMode::TripleBagged,
+			2,
+			0,
+			store_a.clone(),
+		)
+		.unwrap();
+		store_a.register_fresh_channel_keys(triple_signer.pubkeys()).unwrap();
+		let triple_sig = triple_signer
+			.sign_p2mr_input(PqRole::Funding, &[0x11; 32], &[0x22; 32], &[0x33; 32], false)
+			.unwrap();
+		assert!(!triple_sig.is_stateless());
+		assert_eq!(triple_signer.funding_remaining(), Some(3));
+
+		let tree_signer = InMemoryPqChannelSigner::new_with_depth(
+			[0x34; 32],
+			PqChannelMode::HashstoneTree,
+			2,
+			0,
+			store_a,
+		)
+		.unwrap();
+		let tree_sig = tree_signer
+			.sign_p2mr_input(PqRole::Funding, &[0x11; 32], &[0x22; 32], &[0x33; 32], false)
+			.unwrap();
+		assert!(tree_sig.is_stateless());
+
+		let _ = std::fs::remove_dir_all(&dir_a);
+		let _ = std::fs::remove_dir_all(&dir_b);
+		let _ = std::fs::remove_dir_all(&dir_restore);
+	}
+}

@@ -1898,7 +1898,7 @@ async fn sign_verify_msg() {
 
 	// Tests arbitrary message signing and later verification
 	let msg = "OK computer".as_bytes();
-	let sig = node.sign_message(msg);
+	let sig = node.sign_message(msg).unwrap();
 	let pkey = node.node_id();
 	assert!(node.verify_signature(msg, sig.as_str(), &pkey));
 }
@@ -3382,7 +3382,7 @@ async fn do_lsps2_client_service_integration(client_trusts_lsp: bool) {
 		let invoice: &lightning_invoice::Bolt11Invoice = &invoice;
 		let underpayment = lightning_invoice::InvoiceBuilder::new(invoice.currency())
 			.description("Underpay JIT invoice".to_owned())
-			.payment_hash(*invoice.payment_hash())
+			.payment_hash(invoice.payment_hash())
 			.payment_secret(*invoice.payment_secret())
 			.amount_milli_satoshis(1_000_000)
 			.current_timestamp()

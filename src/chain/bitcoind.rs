@@ -5,7 +5,8 @@
 // http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
 // accordance with one or both of these licenses.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -14,16 +15,16 @@ use base64::prelude::BASE64_STANDARD;
 use base64::Engine;
 use bitcoin::{BlockHash, FeeRate, Network, OutPoint, Transaction, Txid};
 use lightning::chain::chaininterface::ConfirmationTarget as LdkConfirmationTarget;
-use lightning::chain::{BestBlock, Listen};
+use lightning::chain::{BlockLocator, Listen};
 use lightning::util::ser::Writeable;
 use lightning_block_sync::gossip::UtxoSource;
-use lightning_block_sync::http::{HttpEndpoint, JsonResponse};
+use lightning_block_sync::http::{HttpClientError, JsonResponse};
 use lightning_block_sync::init::{synchronize_listeners, validate_best_block_header};
 use lightning_block_sync::poll::{ChainPoller, ChainTip, ValidatedBlockHeader};
 use lightning_block_sync::rest::RestClient;
-use lightning_block_sync::rpc::{RpcClient, RpcError};
+use lightning_block_sync::rpc::{RpcClient, RpcClientError};
 use lightning_block_sync::{
-	AsyncBlockSourceResult, BlockData, BlockHeaderData, BlockSource, BlockSourceErrorKind, Cache,
+	BlockData, BlockHeaderData, BlockSource, BlockSourceErrorKind, BlockSourceResult, HeaderCache,
 	SpvClient,
 };
 use serde::Serialize;
@@ -44,9 +45,12 @@ use crate::{Error, NodeMetrics};
 const CHAIN_POLLING_INTERVAL_SECS: u64 = 2;
 const CHAIN_POLLING_TIMEOUT_SECS: u64 = 10;
 
+type BitcoindSpvClient =
+	SpvClient<ChainPoller<Arc<BitcoindClient>, BitcoindClient>, Arc<ChainListener>>;
+
 pub(super) struct BitcoindChainSource {
 	api_client: Arc<BitcoindClient>,
-	header_cache: tokio::sync::Mutex<BoundedHeaderCache>,
+	spv_client: tokio::sync::Mutex<Option<BitcoindSpvClient>>,
 	latest_chain_tip: RwLock<Option<ValidatedBlockHeader>>,
 	wallet_polling_status: Mutex<WalletSyncStatus>,
 	fee_estimator: Arc<OnchainFeeEstimator>,
@@ -69,12 +73,12 @@ impl BitcoindChainSource {
 			rpc_password.clone(),
 		));
 
-		let header_cache = tokio::sync::Mutex::new(BoundedHeaderCache::new());
+		let spv_client = tokio::sync::Mutex::new(None);
 		let latest_chain_tip = RwLock::new(None);
 		let wallet_polling_status = Mutex::new(WalletSyncStatus::Completed);
 		Self {
 			api_client,
-			header_cache,
+			spv_client,
 			latest_chain_tip,
 			wallet_polling_status,
 			fee_estimator,
@@ -100,13 +104,13 @@ impl BitcoindChainSource {
 			rpc_password,
 		));
 
-		let header_cache = tokio::sync::Mutex::new(BoundedHeaderCache::new());
+		let spv_client = tokio::sync::Mutex::new(None);
 		let latest_chain_tip = RwLock::new(None);
 		let wallet_polling_status = Mutex::new(WalletSyncStatus::Completed);
 
 		Self {
 			api_client,
-			header_cache,
+			spv_client,
 			latest_chain_tip,
 			wallet_polling_status,
 			fee_estimator,
@@ -150,46 +154,43 @@ impl BitcoindChainSource {
 				return;
 			}
 
-			let channel_manager_best_block_hash = channel_manager.current_best_block().block_hash;
-			let sweeper_best_block_hash = output_sweeper.current_best_block().block_hash;
-			let onchain_wallet_best_block_hash = onchain_wallet.current_best_block().block_hash;
+			let channel_manager_best_block = channel_manager.current_best_block();
+			let sweeper_best_block = output_sweeper.current_best_block();
+			let onchain_wallet_best_block = onchain_wallet.current_best_block();
 
 			let mut chain_listeners = vec![
-				(onchain_wallet_best_block_hash, &*onchain_wallet as &(dyn Listen + Send + Sync)),
-				(channel_manager_best_block_hash, &*channel_manager as &(dyn Listen + Send + Sync)),
-				(sweeper_best_block_hash, &*output_sweeper as &(dyn Listen + Send + Sync)),
+				(onchain_wallet_best_block, &*onchain_wallet as &(dyn Listen + Send + Sync)),
+				(channel_manager_best_block, &*channel_manager as &(dyn Listen + Send + Sync)),
+				(sweeper_best_block, &*output_sweeper as &(dyn Listen + Send + Sync)),
 			];
 
 			// TODO: Eventually we might want to see if we can synchronize `ChannelMonitor`s
 			// before giving them to `ChainMonitor` it the first place. However, this isn't
 			// trivial as we load them on initialization (in the `Builder`) and only gain
 			// network access during `start`. For now, we just make sure we get the worst known
-			// block hash and sychronize them via `ChainMonitor`.
-			if let Some(worst_channel_monitor_block_hash) = chain_monitor
+			// block locator and synchronize them via `ChainMonitor`.
+			if let Some(worst_channel_monitor_best_block) = chain_monitor
 				.list_monitors()
 				.iter()
 				.flat_map(|channel_id| chain_monitor.get_monitor(*channel_id))
 				.map(|m| m.current_best_block())
 				.min_by_key(|b| b.height)
-				.map(|b| b.block_hash)
 			{
 				chain_listeners.push((
-					worst_channel_monitor_block_hash,
+					worst_channel_monitor_best_block,
 					&*chain_monitor as &(dyn Listen + Send + Sync),
 				));
 			}
 
-			let mut locked_header_cache = self.header_cache.lock().await;
 			let now = SystemTime::now();
 			match synchronize_listeners(
-				self.api_client.as_ref(),
+				Arc::clone(&self.api_client),
 				self.config.network,
-				&mut *locked_header_cache,
 				chain_listeners.clone(),
 			)
 			.await
 			{
-				Ok(chain_tip) => {
+				Ok((header_cache, chain_tip)) => {
 					{
 						log_info!(
 							self.logger,
@@ -197,6 +198,20 @@ impl BitcoindChainSource {
 							now.elapsed().unwrap().as_millis()
 						);
 						*self.latest_chain_tip.write().unwrap() = Some(chain_tip);
+						let chain_poller =
+							ChainPoller::new(Arc::clone(&self.api_client), self.config.network);
+						let chain_listener = Arc::new(ChainListener {
+							onchain_wallet: Arc::clone(&onchain_wallet),
+							channel_manager: Arc::clone(&channel_manager),
+							chain_monitor: Arc::clone(&chain_monitor),
+							output_sweeper: Arc::clone(&output_sweeper),
+						});
+						*self.spv_client.lock().await = Some(SpvClient::new(
+							chain_tip,
+							chain_poller,
+							header_cache,
+							chain_listener,
+						));
 						let unix_time_secs_opt =
 							SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs());
 						let mut locked_node_metrics = self.node_metrics.write().unwrap();
@@ -330,8 +345,8 @@ impl BitcoindChainSource {
 		}
 	}
 
-	pub(super) async fn poll_best_block(&self) -> Result<BestBlock, Error> {
-		self.poll_chain_tip().await.map(|tip| tip.to_best_block())
+	pub(super) async fn poll_best_block(&self) -> Result<BlockLocator, Error> {
+		self.poll_chain_tip().await.map(|tip| tip.to_block_locator())
 	}
 
 	async fn poll_chain_tip(&self) -> Result<ValidatedBlockHeader, Error> {
@@ -393,20 +408,25 @@ impl BitcoindChainSource {
 		&self, onchain_wallet: Arc<Wallet>, channel_manager: Arc<ChannelManager>,
 		chain_monitor: Arc<ChainMonitor>, output_sweeper: Arc<Sweeper>,
 	) -> Result<(), Error> {
-		let latest_chain_tip_opt = self.latest_chain_tip.read().unwrap().clone();
-		let chain_tip =
-			if let Some(tip) = latest_chain_tip_opt { tip } else { self.poll_chain_tip().await? };
-
-		let mut locked_header_cache = self.header_cache.lock().await;
-		let chain_poller = ChainPoller::new(Arc::clone(&self.api_client), self.config.network);
-		let chain_listener = ChainListener {
-			onchain_wallet: Arc::clone(&onchain_wallet),
-			channel_manager: Arc::clone(&channel_manager),
-			chain_monitor: Arc::clone(&chain_monitor),
-			output_sweeper,
-		};
-		let mut spv_client =
-			SpvClient::new(chain_tip, chain_poller, &mut *locked_header_cache, &chain_listener);
+		let mut spv_client_lock = self.spv_client.lock().await;
+		if spv_client_lock.is_none() {
+			let latest_chain_tip_opt = self.latest_chain_tip.read().unwrap().clone();
+			let chain_tip = if let Some(tip) = latest_chain_tip_opt {
+				tip
+			} else {
+				self.poll_chain_tip().await?
+			};
+			let chain_poller = ChainPoller::new(Arc::clone(&self.api_client), self.config.network);
+			let chain_listener = Arc::new(ChainListener {
+				onchain_wallet: Arc::clone(&onchain_wallet),
+				channel_manager: Arc::clone(&channel_manager),
+				chain_monitor: Arc::clone(&chain_monitor),
+				output_sweeper,
+			});
+			*spv_client_lock =
+				Some(SpvClient::new(chain_tip, chain_poller, HeaderCache::new(), chain_listener));
+		}
+		let spv_client = spv_client_lock.as_mut().expect("initialized above");
 
 		let now = SystemTime::now();
 		match spv_client.poll_best_tip().await {
@@ -432,6 +452,7 @@ impl BitcoindChainSource {
 				return Err(Error::TxSyncFailed);
 			},
 		}
+		drop(spv_client_lock);
 
 		let cur_height = channel_manager.current_best_block().height;
 
@@ -657,26 +678,34 @@ impl std::ops::Deref for UtxoSourceClient {
 impl BlockSource for UtxoSourceClient {
 	fn get_header<'a>(
 		&'a self, header_hash: &'a BlockHash, height_hint: Option<u32>,
-	) -> AsyncBlockSourceResult<'a, BlockHeaderData> {
-		match self {
-			Self::Rpc(client) => client.get_header(header_hash, height_hint),
-			Self::Rest(client) => client.get_header(header_hash, height_hint),
+	) -> impl Future<Output = BlockSourceResult<BlockHeaderData>> + Send + 'a {
+		async move {
+			match self {
+				Self::Rpc(client) => client.get_header(header_hash, height_hint).await,
+				Self::Rest(client) => client.get_header(header_hash, height_hint).await,
+			}
 		}
 	}
 
 	fn get_block<'a>(
 		&'a self, header_hash: &'a BlockHash,
-	) -> AsyncBlockSourceResult<'a, BlockData> {
-		match self {
-			Self::Rpc(client) => client.get_block(header_hash),
-			Self::Rest(client) => client.get_block(header_hash),
+	) -> impl Future<Output = BlockSourceResult<BlockData>> + Send + 'a {
+		async move {
+			match self {
+				Self::Rpc(client) => client.get_block(header_hash).await,
+				Self::Rest(client) => client.get_block(header_hash).await,
+			}
 		}
 	}
 
-	fn get_best_block(&self) -> AsyncBlockSourceResult<'_, (BlockHash, Option<u32>)> {
-		match self {
-			Self::Rpc(client) => client.get_best_block(),
-			Self::Rest(client) => client.get_best_block(),
+	fn get_best_block<'a>(
+		&'a self,
+	) -> impl Future<Output = BlockSourceResult<(BlockHash, Option<u32>)>> + Send + 'a {
+		async move {
+			match self {
+				Self::Rpc(client) => client.get_best_block().await,
+				Self::Rest(client) => client.get_best_block().await,
+			}
 		}
 	}
 }
@@ -684,17 +713,23 @@ impl BlockSource for UtxoSourceClient {
 impl UtxoSource for UtxoSourceClient {
 	fn get_block_hash_by_height<'a>(
 		&'a self, block_height: u32,
-	) -> AsyncBlockSourceResult<'a, BlockHash> {
-		match self {
-			Self::Rpc(client) => client.get_block_hash_by_height(block_height),
-			Self::Rest(client) => client.get_block_hash_by_height(block_height),
+	) -> impl Future<Output = BlockSourceResult<BlockHash>> + Send + 'a {
+		async move {
+			match self {
+				Self::Rpc(client) => client.get_block_hash_by_height(block_height).await,
+				Self::Rest(client) => client.get_block_hash_by_height(block_height).await,
+			}
 		}
 	}
 
-	fn is_output_unspent<'a>(&'a self, outpoint: OutPoint) -> AsyncBlockSourceResult<'a, bool> {
-		match self {
-			Self::Rpc(client) => client.is_output_unspent(outpoint),
-			Self::Rest(client) => client.is_output_unspent(outpoint),
+	fn is_output_unspent<'a>(
+		&'a self, outpoint: OutPoint,
+	) -> impl Future<Output = BlockSourceResult<bool>> + Send + 'a {
+		async move {
+			match self {
+				Self::Rpc(client) => client.is_output_unspent(outpoint).await,
+				Self::Rest(client) => client.is_output_unspent(outpoint).await,
+			}
 		}
 	}
 }
@@ -718,10 +753,10 @@ pub enum BitcoindClient {
 impl BitcoindClient {
 	/// Creates a new RPC API client for the chain interactions with Bitcoin Core.
 	pub(crate) fn new_rpc(host: String, port: u16, rpc_user: String, rpc_password: String) -> Self {
-		let http_endpoint = endpoint(host, port);
+		let url = base_url(host, port);
 		let rpc_credentials = rpc_credentials(rpc_user, rpc_password);
 
-		let rpc_client = Arc::new(RpcClient::new(&rpc_credentials, http_endpoint));
+		let rpc_client = Arc::new(RpcClient::new(&rpc_credentials, url));
 
 		let latest_mempool_timestamp = AtomicU64::new(0);
 
@@ -739,12 +774,12 @@ impl BitcoindClient {
 		rest_host: String, rest_port: u16, rpc_host: String, rpc_port: u16, rpc_user: String,
 		rpc_password: String,
 	) -> Self {
-		let rest_endpoint = endpoint(rest_host, rest_port).with_path("/rest".to_string());
-		let rest_client = Arc::new(RestClient::new(rest_endpoint));
+		let rest_url = format!("{}/rest", base_url(rest_host, rest_port));
+		let rest_client = Arc::new(RestClient::new(rest_url));
 
-		let rpc_endpoint = endpoint(rpc_host, rpc_port);
+		let rpc_url = base_url(rpc_host, rpc_port);
 		let rpc_credentials = rpc_credentials(rpc_user, rpc_password);
-		let rpc_client = Arc::new(RpcClient::new(&rpc_credentials, rpc_endpoint));
+		let rpc_client = Arc::new(RpcClient::new(&rpc_credentials, rpc_url));
 
 		let latest_mempool_timestamp = AtomicU64::new(0);
 
@@ -786,7 +821,10 @@ impl BitcoindClient {
 	) -> std::io::Result<Txid> {
 		let tx_serialized = bitcoin::consensus::encode::serialize_hex(tx);
 		let tx_json = serde_json::json!(tx_serialized);
-		rpc_client.call_method::<Txid>("sendrawtransaction", &[tx_json]).await
+		rpc_client
+			.call_method::<Txid>("sendrawtransaction", &[tx_json])
+			.await
+			.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
 	}
 
 	/// Retrieve the fee estimate needed for a transaction to begin
@@ -829,6 +867,7 @@ impl BitcoindClient {
 			)
 			.await
 			.map(|resp| resp.0)
+			.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
 	}
 
 	/// Gets the mempool minimum fee rate.
@@ -851,6 +890,7 @@ impl BitcoindClient {
 			.call_method::<MempoolMinFeeResponse>("getmempoolinfo", &[])
 			.await
 			.map(|resp| resp.0)
+			.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
 	}
 
 	/// Get the mempool minimum fee rate via REST interface.
@@ -861,6 +901,7 @@ impl BitcoindClient {
 			.request_resource::<JsonResponse, MempoolMinFeeResponse>("mempool/info.json")
 			.await
 			.map(|resp| resp.0)
+			.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
 	}
 
 	/// Gets the raw transaction for the provided transaction ID. Returns `None` if not found.
@@ -888,30 +929,8 @@ impl BitcoindClient {
 			.await
 		{
 			Ok(resp) => Ok(Some(resp.0)),
-			Err(e) => match e.into_inner() {
-				Some(inner) => {
-					let rpc_error_res: Result<Box<RpcError>, _> = inner.downcast();
-
-					match rpc_error_res {
-						Ok(rpc_error) => {
-							// Check if it's the 'not found' error code.
-							if rpc_error.code == -5 {
-								Ok(None)
-							} else {
-								Err(std::io::Error::new(std::io::ErrorKind::Other, rpc_error))
-							}
-						},
-						Err(_) => Err(std::io::Error::new(
-							std::io::ErrorKind::Other,
-							"Failed to process getrawtransaction response",
-						)),
-					}
-				},
-				None => Err(std::io::Error::new(
-					std::io::ErrorKind::Other,
-					"Failed to process getrawtransaction response",
-				)),
-			},
+			Err(RpcClientError::Rpc(rpc_error)) if rpc_error.code == -5 => Ok(None),
+			Err(e) => Err(std::io::Error::new(std::io::ErrorKind::Other, e)),
 		}
 	}
 
@@ -926,44 +945,8 @@ impl BitcoindClient {
 			.await
 		{
 			Ok(resp) => Ok(Some(resp.0)),
-			Err(e) => match e.kind() {
-				std::io::ErrorKind::Other => {
-					match e.into_inner() {
-						Some(inner) => {
-							let http_error_res: Result<Box<HttpError>, _> = inner.downcast();
-							match http_error_res {
-								Ok(http_error) => {
-									// Check if it's the HTTP NOT_FOUND error code.
-									if &http_error.status_code == "404" {
-										Ok(None)
-									} else {
-										Err(std::io::Error::new(
-											std::io::ErrorKind::Other,
-											http_error,
-										))
-									}
-								},
-								Err(_) => {
-									let error_msg =
-										format!("Failed to process {} response.", tx_path);
-									Err(std::io::Error::new(
-										std::io::ErrorKind::Other,
-										error_msg.as_str(),
-									))
-								},
-							}
-						},
-						None => {
-							let error_msg = format!("Failed to process {} response.", tx_path);
-							Err(std::io::Error::new(std::io::ErrorKind::Other, error_msg.as_str()))
-						},
-					}
-				},
-				_ => {
-					let error_msg = format!("Failed to process {} response.", tx_path);
-					Err(std::io::Error::new(std::io::ErrorKind::Other, error_msg.as_str()))
-				},
-			},
+			Err(HttpClientError::Http(http_error)) if http_error.status_code == 404 => Ok(None),
+			Err(e) => Err(std::io::Error::new(std::io::ErrorKind::Other, e)),
 		}
 	}
 
@@ -986,6 +969,7 @@ impl BitcoindClient {
 			.call_method::<GetRawMempoolResponse>("getrawmempool", &[verbose_flag_json])
 			.await
 			.map(|resp| resp.0)
+			.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
 	}
 
 	/// Retrieves the raw mempool via the REST interface.
@@ -996,6 +980,7 @@ impl BitcoindClient {
 			)
 			.await
 			.map(|resp| resp.0)
+			.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
 	}
 
 	/// Retrieves an entry from the mempool if it exists, else return `None`.
@@ -1021,30 +1006,8 @@ impl BitcoindClient {
 
 		match client.call_method::<GetMempoolEntryResponse>("getmempoolentry", &[txid_json]).await {
 			Ok(resp) => Ok(Some(MempoolEntry { txid, time: resp.time, height: resp.height })),
-			Err(e) => match e.into_inner() {
-				Some(inner) => {
-					let rpc_error_res: Result<Box<RpcError>, _> = inner.downcast();
-
-					match rpc_error_res {
-						Ok(rpc_error) => {
-							// Check if it's the 'not found' error code.
-							if rpc_error.code == -5 {
-								Ok(None)
-							} else {
-								Err(std::io::Error::new(std::io::ErrorKind::Other, rpc_error))
-							}
-						},
-						Err(_) => Err(std::io::Error::new(
-							std::io::ErrorKind::Other,
-							"Failed to process getmempoolentry response",
-						)),
-					}
-				},
-				None => Err(std::io::Error::new(
-					std::io::ErrorKind::Other,
-					"Failed to process getmempoolentry response",
-				)),
-			},
+			Err(RpcClientError::Rpc(rpc_error)) if rpc_error.code == -5 => Ok(None),
+			Err(e) => Err(std::io::Error::new(std::io::ErrorKind::Other, e)),
 		}
 	}
 
@@ -1247,43 +1210,46 @@ impl BitcoindClient {
 impl BlockSource for BitcoindClient {
 	fn get_header<'a>(
 		&'a self, header_hash: &'a bitcoin::BlockHash, height_hint: Option<u32>,
-	) -> AsyncBlockSourceResult<'a, BlockHeaderData> {
-		match self {
-			BitcoindClient::Rpc { rpc_client, .. } => {
-				Box::pin(async move { rpc_client.get_header(header_hash, height_hint).await })
-			},
-			BitcoindClient::Rest { rest_client, rpc_client, .. } => Box::pin(async move {
-				match rest_client.get_header(header_hash, height_hint).await {
-					Err(e) if e.kind() == BlockSourceErrorKind::Persistent => {
-						rpc_client.get_header(header_hash, height_hint).await
-					},
-					result => result,
-				}
-			}),
+	) -> impl Future<Output = BlockSourceResult<BlockHeaderData>> + Send + 'a {
+		async move {
+			match self {
+				BitcoindClient::Rpc { rpc_client, .. } => {
+					rpc_client.get_header(header_hash, height_hint).await
+				},
+				BitcoindClient::Rest { rest_client, rpc_client, .. } => {
+					match rest_client.get_header(header_hash, height_hint).await {
+						Err(e) if e.kind() == BlockSourceErrorKind::Persistent => {
+							rpc_client.get_header(header_hash, height_hint).await
+						},
+						result => result,
+					}
+				},
+			}
 		}
 	}
 
 	fn get_block<'a>(
 		&'a self, header_hash: &'a bitcoin::BlockHash,
-	) -> AsyncBlockSourceResult<'a, BlockData> {
-		match self {
-			BitcoindClient::Rpc { rpc_client, .. } => {
-				Box::pin(async move { rpc_client.get_block(header_hash).await })
-			},
-			BitcoindClient::Rest { rest_client, .. } => {
-				Box::pin(async move { rest_client.get_block(header_hash).await })
-			},
+	) -> impl Future<Output = BlockSourceResult<BlockData>> + Send + 'a {
+		async move {
+			match self {
+				BitcoindClient::Rpc { rpc_client, .. } => rpc_client.get_block(header_hash).await,
+				BitcoindClient::Rest { rest_client, .. } => {
+					rest_client.get_block(header_hash).await
+				},
+			}
 		}
 	}
 
-	fn get_best_block(&self) -> AsyncBlockSourceResult<'_, (bitcoin::BlockHash, Option<u32>)> {
-		match self {
-			BitcoindClient::Rpc { rpc_client, .. } => {
-				Box::pin(async move { rpc_client.get_best_block().await })
-			},
-			BitcoindClient::Rest { rest_client, .. } => {
-				Box::pin(async move { rest_client.get_best_block().await })
-			},
+	fn get_best_block<'a>(
+		&'a self,
+	) -> impl Future<Output = BlockSourceResult<(bitcoin::BlockHash, Option<u32>)>> + Send + 'a
+	{
+		async move {
+			match self {
+				BitcoindClient::Rpc { rpc_client, .. } => rpc_client.get_best_block().await,
+				BitcoindClient::Rest { rest_client, .. } => rest_client.get_best_block().await,
+			}
 		}
 	}
 }
@@ -1291,17 +1257,13 @@ impl BlockSource for BitcoindClient {
 pub(crate) struct FeeResponse(pub FeeRate);
 
 impl TryInto<FeeResponse> for JsonResponse {
-	type Error = std::io::Error;
-	fn try_into(self) -> std::io::Result<FeeResponse> {
+	type Error = String;
+	fn try_into(self) -> Result<FeeResponse, String> {
 		if !self.0["errors"].is_null() {
-			return Err(std::io::Error::new(
-				std::io::ErrorKind::Other,
-				self.0["errors"].to_string(),
-			));
+			return Err(self.0["errors"].to_string());
 		}
-		let fee_rate_btc_per_kvbyte = self.0["feerate"]
-			.as_f64()
-			.ok_or(std::io::Error::new(std::io::ErrorKind::Other, "Failed to parse fee rate"))?;
+		let fee_rate_btc_per_kvbyte =
+			self.0["feerate"].as_f64().ok_or_else(|| "Failed to parse fee rate".to_string())?;
 		// Bitcoin Core gives us a feerate in BTC/KvB.
 		// Thus, we multiply by 25_000_000 (10^8 / 4) to get satoshis/kwu.
 		let fee_rate = {
@@ -1315,11 +1277,11 @@ impl TryInto<FeeResponse> for JsonResponse {
 pub(crate) struct MempoolMinFeeResponse(pub FeeRate);
 
 impl TryInto<MempoolMinFeeResponse> for JsonResponse {
-	type Error = std::io::Error;
-	fn try_into(self) -> std::io::Result<MempoolMinFeeResponse> {
+	type Error = String;
+	fn try_into(self) -> Result<MempoolMinFeeResponse, String> {
 		let fee_rate_btc_per_kvbyte = self.0["mempoolminfee"]
 			.as_f64()
-			.ok_or(std::io::Error::new(std::io::ErrorKind::Other, "Failed to parse fee rate"))?;
+			.ok_or_else(|| "Failed to parse fee rate".to_string())?;
 		// Bitcoin Core gives us a feerate in BTC/KvB.
 		// Thus, we multiply by 25_000_000 (10^8 / 4) to get satoshis/kwu.
 		let fee_rate = {
@@ -1333,25 +1295,18 @@ impl TryInto<MempoolMinFeeResponse> for JsonResponse {
 pub(crate) struct GetRawTransactionResponse(pub Transaction);
 
 impl TryInto<GetRawTransactionResponse> for JsonResponse {
-	type Error = std::io::Error;
-	fn try_into(self) -> std::io::Result<GetRawTransactionResponse> {
+	type Error = String;
+	fn try_into(self) -> Result<GetRawTransactionResponse, String> {
 		// Accept both the bare hex-encoded TX from RPC, and the REST response
 		// of a JSON object with the hex-encoded TX in the 'hex' field.
 		let tx = self
 			.0
 			.as_str()
 			.or_else(|| self.0.get("hex").and_then(|v| v.as_str()))
-			.ok_or(std::io::Error::new(
-				std::io::ErrorKind::Other,
-				"Failed to parse getrawtransaction response",
-			))
+			.ok_or_else(|| "Failed to parse getrawtransaction response".to_string())
 			.and_then(|s| {
-				bitcoin::consensus::encode::deserialize_hex(s).map_err(|_| {
-					std::io::Error::new(
-						std::io::ErrorKind::Other,
-						"Failed to parse getrawtransaction response",
-					)
-				})
+				bitcoin::consensus::encode::deserialize_hex(s)
+					.map_err(|_| "Failed to parse getrawtransaction response".to_string())
 			})?;
 
 		Ok(GetRawTransactionResponse(tx))
@@ -1361,12 +1316,12 @@ impl TryInto<GetRawTransactionResponse> for JsonResponse {
 pub struct GetRawMempoolResponse(HashSet<Txid>);
 
 impl TryInto<GetRawMempoolResponse> for JsonResponse {
-	type Error = std::io::Error;
-	fn try_into(self) -> std::io::Result<GetRawMempoolResponse> {
-		let res = self.0.as_array().ok_or(std::io::Error::new(
-			std::io::ErrorKind::Other,
-			"Failed to parse getrawmempool response",
-		))?;
+	type Error = String;
+	fn try_into(self) -> Result<GetRawMempoolResponse, String> {
+		let res = self
+			.0
+			.as_array()
+			.ok_or_else(|| "Failed to parse getrawmempool response".to_string())?;
 
 		let mut mempool_transactions = HashSet::with_capacity(res.len());
 
@@ -1375,17 +1330,11 @@ impl TryInto<GetRawMempoolResponse> for JsonResponse {
 				match hex_str.parse::<Txid>() {
 					Ok(txid) => txid,
 					Err(_) => {
-						return Err(std::io::Error::new(
-							std::io::ErrorKind::Other,
-							"Failed to parse getrawmempool response",
-						));
+						return Err("Failed to parse getrawmempool response".to_string());
 					},
 				}
 			} else {
-				return Err(std::io::Error::new(
-					std::io::ErrorKind::Other,
-					"Failed to parse getrawmempool response",
-				));
+				return Err("Failed to parse getrawmempool response".to_string());
 			};
 
 			mempool_transactions.insert(txid);
@@ -1401,30 +1350,24 @@ pub struct GetMempoolEntryResponse {
 }
 
 impl TryInto<GetMempoolEntryResponse> for JsonResponse {
-	type Error = std::io::Error;
-	fn try_into(self) -> std::io::Result<GetMempoolEntryResponse> {
-		let res = self.0.as_object().ok_or(std::io::Error::new(
-			std::io::ErrorKind::Other,
-			"Failed to parse getmempoolentry response",
-		))?;
+	type Error = String;
+	fn try_into(self) -> Result<GetMempoolEntryResponse, String> {
+		let res = self
+			.0
+			.as_object()
+			.ok_or_else(|| "Failed to parse getmempoolentry response".to_string())?;
 
 		let time = match res["time"].as_u64() {
 			Some(time) => time,
 			None => {
-				return Err(std::io::Error::new(
-					std::io::ErrorKind::Other,
-					"Failed to parse getmempoolentry response",
-				));
+				return Err("Failed to parse getmempoolentry response".to_string());
 			},
 		};
 
 		let height = match res["height"].as_u64().and_then(|h| h.try_into().ok()) {
 			Some(height) => height,
 			None => {
-				return Err(std::io::Error::new(
-					std::io::ErrorKind::Other,
-					"Failed to parse getmempoolentry response",
-				));
+				return Err("Failed to parse getmempoolentry response".to_string());
 			},
 		};
 
@@ -1447,46 +1390,6 @@ pub(crate) struct MempoolEntry {
 pub(crate) enum FeeRateEstimationMode {
 	Economical,
 	Conservative,
-}
-
-const MAX_HEADER_CACHE_ENTRIES: usize = 100;
-
-pub(crate) struct BoundedHeaderCache {
-	header_map: HashMap<BlockHash, ValidatedBlockHeader>,
-	recently_seen: VecDeque<BlockHash>,
-}
-
-impl BoundedHeaderCache {
-	pub(crate) fn new() -> Self {
-		let header_map = HashMap::new();
-		let recently_seen = VecDeque::new();
-		Self { header_map, recently_seen }
-	}
-}
-
-impl Cache for BoundedHeaderCache {
-	fn look_up(&self, block_hash: &BlockHash) -> Option<&ValidatedBlockHeader> {
-		self.header_map.get(block_hash)
-	}
-
-	fn block_connected(&mut self, block_hash: BlockHash, block_header: ValidatedBlockHeader) {
-		self.recently_seen.push_back(block_hash);
-		self.header_map.insert(block_hash, block_header);
-
-		if self.header_map.len() >= MAX_HEADER_CACHE_ENTRIES {
-			// Keep dropping old entries until we've actually removed a header entry.
-			while let Some(oldest_entry) = self.recently_seen.pop_front() {
-				if self.header_map.remove(&oldest_entry).is_some() {
-					break;
-				}
-			}
-		}
-	}
-
-	fn block_disconnected(&mut self, block_hash: &BlockHash) -> Option<ValidatedBlockHeader> {
-		self.recently_seen.retain(|e| e != block_hash);
-		self.header_map.remove(block_hash)
-	}
 }
 
 pub(crate) struct ChainListener {
@@ -1513,7 +1416,7 @@ impl Listen for ChainListener {
 		self.output_sweeper.block_connected(block, height);
 	}
 
-	fn blocks_disconnected(&self, fork_point_block: lightning::chain::BestBlock) {
+	fn blocks_disconnected(&self, fork_point_block: BlockLocator) {
 		self.onchain_wallet.blocks_disconnected(fork_point_block);
 		self.channel_manager.blocks_disconnected(fork_point_block);
 		self.chain_monitor.blocks_disconnected(fork_point_block);
@@ -1525,23 +1428,8 @@ pub(crate) fn rpc_credentials(rpc_user: String, rpc_password: String) -> String 
 	BASE64_STANDARD.encode(format!("{}:{}", rpc_user, rpc_password))
 }
 
-pub(crate) fn endpoint(host: String, port: u16) -> HttpEndpoint {
-	HttpEndpoint::for_host(host).with_port(port)
-}
-
-#[derive(Debug)]
-pub struct HttpError {
-	pub(crate) status_code: String,
-	pub(crate) contents: Vec<u8>,
-}
-
-impl std::error::Error for HttpError {}
-
-impl std::fmt::Display for HttpError {
-	fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-		let contents = String::from_utf8_lossy(&self.contents);
-		write!(f, "status_code: {}, contents: {}", self.status_code, contents)
-	}
+pub(crate) fn base_url(host: String, port: u16) -> String {
+	format!("http://{}:{}", host, port)
 }
 
 #[cfg(test)]

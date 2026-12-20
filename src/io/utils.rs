@@ -472,8 +472,7 @@ macro_rules! impl_read_write_change_set_type {
 				secondary_namespace
 			};
 			let bytes =
-				match KVStoreSync::read(&*kv_store, $primary_namespace, resolved_secondary, $key)
-				{
+				match KVStoreSync::read(&*kv_store, $primary_namespace, resolved_secondary, $key) {
 					Ok(bytes) => bytes,
 					Err(e) => {
 						if e.kind() == lightning::io::ErrorKind::NotFound {

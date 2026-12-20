@@ -199,6 +199,7 @@ interface Node {
 	void reset_network_graph();
 	[Throws=NodeError]
 	u32 update_rgs_snapshot();
+	[Throws=NodeError]
 	string sign_message([ByRef]sequence<u8> msg);
 	boolean verify_signature([ByRef]sequence<u8> msg, [ByRef]string sig, [ByRef]PublicKey pkey);
 	[Throws=NodeError]
@@ -413,6 +414,7 @@ enum NodeError {
 	"WalletOperationFailed",
 	"WalletOperationTimeout",
 	"OnchainTxSigningFailed",
+	"MessageSigningFailed",
 	"TxSyncFailed",
 	"TxSyncTimeout",
 	"GossipUpdateFailed",
@@ -656,6 +658,7 @@ dictionary LSPS1ChannelInfo {
 
 enum LSPS1PaymentState {
 	"ExpectPayment",
+	"Hold",
 	"Paid",
 	"Refunded",
 };
@@ -701,6 +704,19 @@ dictionary OutPoint {
 	u32 vout;
 };
 
+enum ChannelCryptoType {
+	"P2wsh",
+	"P2tr",
+	"P2mrHybrid",
+	"P2mrMusig2",
+	"P2mrShrincs",
+	"P2mrTripleBagged",
+	"P2mrP521Shrincs",
+	"P2mrEccP521",
+	"P2mrP521",
+	"P2mrHashstoneTree",
+};
+
 dictionary ChannelDetails {
 	ChannelId channel_id;
 	PublicKey counterparty_node_id;
@@ -734,6 +750,10 @@ dictionary ChannelDetails {
 	u64 inbound_htlc_minimum_msat;
 	u64? inbound_htlc_maximum_msat;
 	ChannelConfig config;
+	ChannelCryptoType channel_crypto_type;
+	boolean is_truc;
+	u32 funding_gen;
+	u64? shrincs_funding_remaining;
 };
 
 dictionary ClosedChannelDetails {
