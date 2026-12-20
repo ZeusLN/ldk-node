@@ -22,8 +22,8 @@ use bdk_wallet::{KeychainKind, Wallet as BdkWallet};
 use bitcoin::bip32::{ChildNumber, DerivationPath, Xpriv, Xpub};
 use bitcoin::key::Secp256k1;
 use bitcoin::secp256k1::PublicKey;
-use bitcoin::{BlockHash, Network};
-use lightning::chain::{chainmonitor, BestBlock, Watch};
+use bitcoin::Network;
+use lightning::chain::{chainmonitor, BlockLocator, Watch};
 use lightning::io::Cursor;
 use lightning::ln::channelmanager::{self, ChainParameters, ChannelManagerReadArgs};
 use lightning::ln::msgs::{RoutingMessageHandler, SocketAddress};
@@ -42,7 +42,7 @@ use lightning::util::persist::{
 };
 use lightning::util::ser::ReadableArgs;
 use lightning::util::sweep::OutputSweeper;
-use lightning_persister::fs_store::FilesystemStore;
+use lightning_persister::fs_store::v1::FilesystemStore;
 use vss_client::headers::VssHeaderProvider;
 
 use crate::chain::ChainSource;
@@ -1207,9 +1207,8 @@ fn build_with_store_internal(
 	gossip_source_config: Option<&GossipSourceConfig>,
 	liquidity_source_config: Option<&LiquiditySourceConfig>,
 	pathfinding_scores_sync_config: Option<&PathfindingScoresSyncConfig>,
-	async_payments_role: Option<AsyncPaymentsRole>,
-	p2mr_wallet_config: Option<&P2mrWalletConfig>, seed_bytes: [u8; 64], runtime: Arc<Runtime>,
-	logger: Arc<Logger>, kv_store: Arc<DynStore>,
+	async_payments_role: Option<AsyncPaymentsRole>, p2mr_wallet_config: Option<&P2mrWalletConfig>,
+	seed_bytes: [u8; 64], runtime: Arc<Runtime>, logger: Arc<Logger>, kv_store: Arc<DynStore>,
 ) -> Result<Node, BuildError> {
 	optionally_install_rustls_cryptoprovider();
 
@@ -1515,15 +1514,16 @@ fn build_with_store_internal(
 		// therefore automatically falls back to stateless SHRINCS signatures (5,777 bytes)
 		// instead of risking counter reuse.
 		let state_dir = Path::new(&config.storage_dir_path).join("shrincs_state");
-		let mut state_store = bdk_wallet::shrincs::FileStateStore::open(&state_dir).map_err(|e| {
-			log_error!(
-				logger,
-				"Failed to open local SHRINCS state store at {}: {}",
-				state_dir.display(),
-				e
-			);
-			BuildError::StoragePathAccessFailed
-		})?;
+		let mut state_store =
+			bdk_wallet::shrincs::FileStateStore::open(&state_dir).map_err(|e| {
+				log_error!(
+					logger,
+					"Failed to open local SHRINCS state store at {}: {}",
+					state_dir.display(),
+					e
+				);
+				BuildError::StoragePathAccessFailed
+			})?;
 		let existing_state = state_store.state(&shrincs_pk).map_err(|e| {
 			log_error!(logger, "Failed to read local SHRINCS state: {}", e);
 			BuildError::ReadFailed
@@ -1624,6 +1624,7 @@ fn build_with_store_internal(
 		Arc::clone(&persister),
 		Arc::clone(&keys_manager),
 		peer_storage_key,
+		false,
 	));
 
 	// Initialize the network graph, scorer, and router
@@ -1694,17 +1695,22 @@ fn build_with_store_internal(
 	let mut user_config = default_user_config(&config);
 
 	if liquidity_source_config.and_then(|lsc| lsc.lsps2_service.as_ref()).is_some() {
-		// If we act as an LSPS2 service, we need to to be able to intercept HTLCs and forward the
+		// If we act as an LSPS2 service, we need to be able to intercept HTLCs and forward the
 		// information to the service handler.
-		user_config.accept_intercept_htlcs = true;
+		user_config.htlc_interception_flags =
+			lightning::util::config::HTLCInterceptionFlags::ToInterceptSCIDs as u8;
 
-		// If we act as an LSPS2 service, we allow forwarding to unnannounced channels.
+		// If we act as an LSPS2 service, we allow forwarding to unannounced channels.
 		user_config.accept_forwards_to_priv_channels = true;
 
 		// If we act as an LSPS2 service, set the HTLC-value-in-flight to 100% of the channel value
 		// to ensure we can forward the initial payment.
-		user_config.channel_handshake_config.max_inbound_htlc_value_in_flight_percent_of_channel =
-			100;
+		user_config
+			.channel_handshake_config
+			.announced_channel_max_inbound_htlc_value_in_flight_percentage = 100;
+		user_config
+			.channel_handshake_config
+			.unannounced_channel_max_inbound_htlc_value_in_flight_percentage = 100;
 	}
 
 	if let Some(role) = async_payments_role {
@@ -1753,8 +1759,8 @@ fn build_with_store_internal(
 				user_config,
 				channel_monitor_references,
 			);
-			let (_hash, channel_manager) =
-				<(BlockHash, ChannelManager)>::read(&mut reader, read_args).map_err(|e| {
+			let (_locator, channel_manager) =
+				<(BlockLocator, ChannelManager)>::read(&mut reader, read_args).map_err(|e| {
 					log_error!(logger, "Failed to read channel manager from store: {}", e);
 					BuildError::ReadFailed
 				})?;
@@ -1762,7 +1768,7 @@ fn build_with_store_internal(
 		} else {
 			// We're starting a fresh node.
 			let best_block =
-				chain_tip_opt.unwrap_or_else(|| BestBlock::from_network(config.network));
+				chain_tip_opt.unwrap_or_else(|| BlockLocator::from_network(config.network));
 
 			let chain_params = ChainParameters { network: config.network.into(), best_block };
 			channelmanager::ChannelManager::new(
@@ -1806,6 +1812,7 @@ fn build_with_store_internal(
 				Arc::clone(&channel_manager),
 				IgnoringMessageHandler {},
 				IgnoringMessageHandler {},
+				false,
 			))
 		} else {
 			Arc::new(OnionMessenger::new(
@@ -1828,8 +1835,12 @@ fn build_with_store_internal(
 
 	let gossip_source = match gossip_source_config {
 		GossipSourceConfig::P2PNetwork => {
-			let p2p_source =
-				Arc::new(GossipSource::new_p2p(Arc::clone(&network_graph), Arc::clone(&logger)));
+			let p2p_source = Arc::new(GossipSource::new_p2p(
+				Arc::clone(&network_graph),
+				Arc::clone(&chain_source),
+				Arc::clone(&runtime),
+				Arc::clone(&logger),
+			));
 
 			// Reset the RGS sync timestamp in case we somehow switch gossip sources
 			{
@@ -1882,7 +1893,6 @@ fn build_with_store_internal(
 				Arc::clone(&wallet),
 				Arc::clone(&channel_manager),
 				Arc::clone(&keys_manager),
-				Arc::clone(&chain_source),
 				Arc::clone(&tx_broadcaster),
 				Arc::clone(&kv_store),
 				Arc::clone(&config),
@@ -1976,12 +1986,6 @@ fn build_with_store_internal(
 	));
 
 	liquidity_source.as_ref().map(|l| l.set_peer_manager(Arc::clone(&peer_manager)));
-
-	gossip_source.set_gossip_verifier(
-		Arc::clone(&chain_source),
-		Arc::clone(&peer_manager),
-		Arc::clone(&runtime),
-	);
 
 	let connection_manager =
 		Arc::new(ConnectionManager::new(Arc::clone(&peer_manager), Arc::clone(&logger)));
@@ -2087,7 +2091,7 @@ fn build_with_store_internal(
 }
 
 fn load_or_create_bdk_wallet<D>(
-	descriptor: D, change_descriptor: D, network: Network, chain_tip_opt: Option<BestBlock>,
+	descriptor: D, change_descriptor: D, network: Network, chain_tip_opt: Option<BlockLocator>,
 	wallet_persister: &mut KVStoreWalletPersister, logger: &Arc<Logger>,
 ) -> Result<(bdk_wallet::PersistedWallet<KVStoreWalletPersister>, bool), BuildError>
 where
@@ -2156,6 +2160,7 @@ fn optionally_install_rustls_cryptoprovider() {
 	INIT_CRYPTO.call_once(|| {
 		// Ensure we always install a `CryptoProvider` for `rustls` if it was somehow not previously installed by now.
 		if rustls::crypto::CryptoProvider::get_default().is_none() {
+			#[allow(deprecated)]
 			let _ = rustls::crypto::ring::default_provider().install_default();
 		}
 
@@ -2384,8 +2389,12 @@ mod tests {
 			use std::sync::atomic::{AtomicU64, Ordering};
 			static COUNTER: AtomicU64 = AtomicU64::new(0);
 			let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-			let path = std::env::temp_dir()
-				.join(format!("ldk-node-{}-{}-{}", prefix, std::process::id(), n));
+			let path = std::env::temp_dir().join(format!(
+				"ldk-node-{}-{}-{}",
+				prefix,
+				std::process::id(),
+				n
+			));
 			let _ = std::fs::remove_dir_all(&path);
 			std::fs::create_dir_all(&path).unwrap();
 			Self(path)
@@ -2451,7 +2460,10 @@ mod tests {
 			});
 			let node =
 				builder.build_with_store(test_node_entropy(seed), Arc::clone(&kv_store_a)).unwrap();
-			assert_eq!(node.onchain_payment().shrincs_public_key().as_deref(), Some(pk_hex.as_str()));
+			assert_eq!(
+				node.onchain_payment().shrincs_public_key().as_deref(),
+				Some(pk_hex.as_str())
+			);
 			assert_eq!(
 				node.onchain_payment().shrincs_key_state(),
 				Ok(Some(ShrincsKeyState::Stateful { next_counter: 0, remaining: 16 }))
@@ -2474,7 +2486,10 @@ mod tests {
 			});
 			let node =
 				builder.build_with_store(test_node_entropy(seed), Arc::clone(&kv_store_a)).unwrap();
-			assert_eq!(node.onchain_payment().shrincs_public_key().as_deref(), Some(pk_hex.as_str()));
+			assert_eq!(
+				node.onchain_payment().shrincs_public_key().as_deref(),
+				Some(pk_hex.as_str())
+			);
 			assert_eq!(
 				node.onchain_payment().shrincs_key_state(),
 				Ok(Some(ShrincsKeyState::Stateless))
@@ -2495,7 +2510,10 @@ mod tests {
 				..Default::default()
 			});
 			let node = builder.build_with_store(test_node_entropy(seed), kv_store_c).unwrap();
-			assert_eq!(node.onchain_payment().shrincs_public_key().as_deref(), Some(pk_hex.as_str()));
+			assert_eq!(
+				node.onchain_payment().shrincs_public_key().as_deref(),
+				Some(pk_hex.as_str())
+			);
 			assert_eq!(
 				node.onchain_payment().shrincs_key_state(),
 				Ok(Some(ShrincsKeyState::Stateless))
@@ -2505,7 +2523,7 @@ mod tests {
 
 	#[test]
 	fn p2mr_rejects_invalid_shrincs_tree_depth() {
-		use crate::config::{MAX_SHRINCS_TREE_DEPTH, P2mrWalletConfig};
+		use crate::config::{P2mrWalletConfig, MAX_SHRINCS_TREE_DEPTH};
 		use bitcoin::Network;
 
 		for bad_depth in [0, MAX_SHRINCS_TREE_DEPTH + 1] {
@@ -2538,10 +2556,8 @@ mod tests {
 			builder.set_network(Network::Signet);
 			builder.set_storage_dir_path(dir.path().to_string_lossy().into_owned());
 			let node = builder.build_with_store(test_node_entropy([55u8; 64]), kv_store).unwrap();
-			let wpkh = node
-				.onchain_payment()
-				.new_address_with_type(OnchainAddressType::P2wpkh)
-				.unwrap();
+			let wpkh =
+				node.onchain_payment().new_address_with_type(OnchainAddressType::P2wpkh).unwrap();
 			assert!(wpkh.to_string().starts_with("tb1q"));
 			assert!(node
 				.onchain_payment()
@@ -2566,14 +2582,10 @@ mod tests {
 				.build_with_store(test_node_entropy([56u8; 64]), Arc::clone(&kv_store))
 				.unwrap();
 			let default_addr = node.onchain_payment().new_address().unwrap();
-			let p2mr_addr = node
-				.onchain_payment()
-				.new_address_with_type(OnchainAddressType::P2mr)
-				.unwrap();
-			let wpkh_addr = node
-				.onchain_payment()
-				.new_address_with_type(OnchainAddressType::P2wpkh)
-				.unwrap();
+			let p2mr_addr =
+				node.onchain_payment().new_address_with_type(OnchainAddressType::P2mr).unwrap();
+			let wpkh_addr =
+				node.onchain_payment().new_address_with_type(OnchainAddressType::P2wpkh).unwrap();
 			assert!(default_addr.to_string().starts_with("tb1z"));
 			assert!(p2mr_addr.to_string().starts_with("tb1z"));
 			assert_ne!(default_addr, p2mr_addr);
@@ -2605,14 +2617,10 @@ mod tests {
 		let best_block = node.status().current_best_block;
 		assert!(best_block.height > 1889, "unexpected SHRINCSnet height: {}", best_block.height);
 
-		let p2mr_addr = node
-			.onchain_payment()
-			.new_address_with_type(OnchainAddressType::P2mr)
-			.unwrap();
-		let wpkh_addr = node
-			.onchain_payment()
-			.new_address_with_type(OnchainAddressType::P2wpkh)
-			.unwrap();
+		let p2mr_addr =
+			node.onchain_payment().new_address_with_type(OnchainAddressType::P2mr).unwrap();
+		let wpkh_addr =
+			node.onchain_payment().new_address_with_type(OnchainAddressType::P2wpkh).unwrap();
 		assert!(p2mr_addr.to_string().starts_with("tb1z"));
 		assert!(wpkh_addr.to_string().starts_with("tb1q"));
 		assert_eq!(

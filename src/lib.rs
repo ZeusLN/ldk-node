@@ -102,6 +102,7 @@ pub mod logger;
 mod message_handler;
 pub mod payment;
 mod peer_store;
+pub mod pq;
 mod runtime;
 mod scoring;
 mod tx_broadcaster;
@@ -147,16 +148,18 @@ use ffi::{maybe_map_fee_rate_opt, FfiFeeRate};
 use gossip::GossipSource;
 use graph::NetworkGraph;
 use io::utils::write_node_metrics;
-use lightning::chain::BestBlock;
-use lightning::events::bump_transaction::{Input, Wallet as LdkWallet};
+use lightning::chain::BlockLocator;
 use lightning::impl_writeable_tlv_based;
 use lightning::ln::chan_utils::FUNDING_TRANSACTION_WITNESS_WEIGHT;
 use lightning::ln::channel_state::{ChannelDetails as LdkChannelDetails, ChannelShutdownState};
 use lightning::ln::channelmanager::PaymentId;
-use lightning::ln::funding::SpliceContribution;
+use lightning::ln::funding::FundingContributionError;
 use lightning::ln::msgs::SocketAddress;
 use lightning::routing::gossip::NodeAlias;
 use lightning::util::persist::KVStoreSync;
+use lightning::util::wallet_utils::{
+	CoinSelection, CoinSelectionSourceSync, ConfirmedUtxo, Input, Wallet as LdkWallet,
+};
 use lightning_background_processor::process_events_async;
 use lightning_types::features::InitFeatures;
 use liquidity::{LSPS1Liquidity, LSPS7Liquidity, LiquiditySource};
@@ -175,7 +178,8 @@ use types::{
 	Graph, KeysManager, OnionMessenger, PaymentStore, PeerManager, Router, Scorer, Sweeper, Wallet,
 };
 pub use types::{
-	ChannelDetails, CustomTlvRecord, DynStore, PeerDetails, SyncAndAsyncKVStore, UserChannelId,
+	ChannelCryptoType, ChannelDetails, CustomTlvRecord, DynStore, PeerDetails, SyncAndAsyncKVStore,
+	UserChannelId,
 };
 use wallet::SpliceInInputs;
 pub use {
@@ -1230,7 +1234,7 @@ impl Node {
 		if !announce_for_forwarding {
 			user_config
 				.channel_handshake_config
-				.max_inbound_htlc_value_in_flight_percent_of_channel = 100;
+				.unannounced_channel_max_inbound_htlc_value_in_flight_percentage = 100;
 		}
 
 		let push_msat = push_to_counterparty_msat.unwrap_or(0);
@@ -1659,37 +1663,92 @@ impl Node {
 				// correctly when viewing this splice-in.
 				self.wallet.insert_txo(funding_txo.into_bitcoin_outpoint(), funding_output)?;
 
-				let change_address = self.wallet.get_new_internal_address()?;
+				let change_address = selection
+					.change_value_sats
+					.map(|_| self.wallet.get_new_internal_address())
+					.transpose()?;
+				let change_output = change_address.as_ref().and_then(|addr| {
+					selection.change_value_sats.map(|value_sats| bitcoin::TxOut {
+						value: Amount::from_sat(value_sats),
+						script_pubkey: addr.script_pubkey(),
+					})
+				});
 
-				let contribution = SpliceContribution::SpliceIn {
-					value: Amount::from_sat(splice_amount_sats),
-					inputs: selection.inputs,
-					change_script: Some(change_address.script_pubkey()),
-				};
+				struct PreselectedSpliceCoinSelection {
+					inputs: Vec<ConfirmedUtxo>,
+					change_output: Option<bitcoin::TxOut>,
+				}
 
-				self.channel_manager
-					.splice_channel(
-						&channel_details.channel_id,
-						&counterparty_node_id,
-						contribution,
-						funding_feerate_per_kw,
-						None,
-					)
-					.map_err(|e| {
-						log_error!(self.logger, "Failed to splice channel: {:?}", e);
+				impl CoinSelectionSourceSync for PreselectedSpliceCoinSelection {
+					fn select_confirmed_utxos(
+						&self, _claim_id: Option<lightning::chain::ClaimId>,
+						_must_spend: Vec<Input>, _must_pay_to: &[bitcoin::TxOut],
+						_target_feerate_sat_per_1000_weight: u32, _max_tx_weight: u64,
+					) -> Result<CoinSelection, ()> {
+						Ok(CoinSelection {
+							confirmed_utxos: self.inputs.clone(),
+							change_output: self.change_output.clone(),
+						})
+					}
+
+					fn sign_psbt(&self, _psbt: bitcoin::Psbt) -> Result<bitcoin::Transaction, ()> {
+						Err(())
+					}
+				}
+
+				let cancel_change_address = |change_address: &Option<Address>| {
+					if let Some(addr) = change_address {
 						let tx = bitcoin::Transaction {
 							version: bitcoin::transaction::Version::TWO,
 							lock_time: bitcoin::absolute::LockTime::ZERO,
 							input: vec![],
 							output: vec![bitcoin::TxOut {
 								value: Amount::ZERO,
-								script_pubkey: change_address.script_pubkey(),
+								script_pubkey: addr.script_pubkey(),
 							}],
 						};
-						match self.wallet.cancel_tx(&tx) {
-							Ok(()) => Error::ChannelSplicingFailed,
-							Err(e) => e,
+						let _ = self.wallet.cancel_tx(&tx);
+					}
+				};
+
+				let funding_template = self
+					.channel_manager
+					.splice_channel(&channel_details.channel_id, &counterparty_node_id)
+					.map_err(|e| {
+						log_error!(self.logger, "Failed to splice channel: {:?}", e);
+						cancel_change_address(&change_address);
+						Error::ChannelSplicingFailed
+					})?;
+
+				let coin_selection =
+					PreselectedSpliceCoinSelection { inputs: selection.inputs, change_output };
+				let contribution = funding_template
+					.without_prior_contribution(fee_rate, fee_rate)
+					.with_coin_selection_source_sync(coin_selection)
+					.add_value(Amount::from_sat(splice_amount_sats))
+					.and_then(|builder| builder.build())
+					.map_err(|e| {
+						log_error!(self.logger, "Failed to build splice contribution: {:?}", e);
+						cancel_change_address(&change_address);
+						match e {
+							FundingContributionError::ManuallySelectedInputsInsufficient => {
+								Error::InsufficientFunds
+							},
+							_ => Error::ChannelSplicingFailed,
 						}
+					})?;
+
+				self.channel_manager
+					.funding_contributed(
+						&channel_details.channel_id,
+						&counterparty_node_id,
+						contribution,
+						None,
+					)
+					.map_err(|e| {
+						log_error!(self.logger, "Failed to splice channel: {:?}", e);
+						cancel_change_address(&change_address);
+						Error::ChannelSplicingFailed
 					})
 			};
 			start_splice().map_err(|e| {
@@ -1769,8 +1828,6 @@ impl Node {
 
 			self.wallet.parse_and_validate_address(address)?;
 
-			let contribution = SpliceContribution::SpliceOut { outputs: vec![output] };
-
 			let funding_txo = channel_details.funding_txo.ok_or_else(|| {
 				log_error!(self.logger, "Failed to splice channel: channel not yet ready",);
 				Error::ChannelSplicingFailed
@@ -1783,12 +1840,41 @@ impl Node {
 
 			self.wallet.insert_txo(funding_txo.into_bitcoin_outpoint(), funding_output)?;
 
+			let fee_rate = bitcoin::FeeRate::from_sat_per_kwu(u64::from(funding_feerate_per_kw));
+			let funding_template = self
+				.channel_manager
+				.splice_channel(&channel_details.channel_id, &counterparty_node_id)
+				.map_err(|e| {
+					log_error!(
+						self.logger,
+						"Failed to splice out {}sats at {} sat/kwu: {:?}",
+						splice_amount_sats,
+						funding_feerate_per_kw,
+						e
+					);
+					Error::ChannelSplicingFailed
+				})?;
+
+			let contribution = funding_template
+				.without_prior_contribution(fee_rate, fee_rate)
+				.add_outputs(vec![output])
+				.build()
+				.map_err(|e| {
+					log_error!(
+						self.logger,
+						"Failed to build splice-out contribution for {}sats at {} sat/kwu: {:?}",
+						splice_amount_sats,
+						funding_feerate_per_kw,
+						e
+					);
+					Error::ChannelSplicingFailed
+				})?;
+
 			self.channel_manager
-				.splice_channel(
+				.funding_contributed(
 					&channel_details.channel_id,
 					&counterparty_node_id,
 					contribution,
-					funding_feerate_per_kw,
 					None,
 				)
 				.map_err(|e| {
@@ -1941,10 +2027,10 @@ impl Node {
 			open_channels.iter().find(|c| c.user_channel_id == user_channel_id.0)
 		{
 			self.channel_manager
-				.update_channel_config(
+				.update_partial_channel_config(
 					&counterparty_node_id,
 					&[channel_details.channel_id],
-					&(channel_config).clone().into(),
+					&channel_config.into(),
 				)
 				.map_err(|_| Error::ChannelConfigUpdateFailed)
 		} else {
@@ -2149,8 +2235,8 @@ impl Node {
 	/// can be sure that the signature was generated by the caller.
 	/// Signatures are EC recoverable, meaning that given the message and the
 	/// signature the `PublicKey` of the signer can be extracted.
-	pub fn sign_message(&self, msg: &[u8]) -> String {
-		self.keys_manager.sign_message(msg)
+	pub fn sign_message(&self, msg: &[u8]) -> Result<String, Error> {
+		self.keys_manager.sign_message(msg).map_err(|()| Error::MessageSigningFailed)
 	}
 
 	/// Verifies that the given ECDSA signature was created for the given message with the
@@ -2428,6 +2514,21 @@ impl Node {
 impl Drop for Node {
 	fn drop(&mut self) {
 		let _ = self.stop();
+	}
+}
+
+/// Details of a known block as returned by [`Node::status`].
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub struct BestBlock {
+	/// The block's hash.
+	pub block_hash: bitcoin::BlockHash,
+	/// The block's height.
+	pub height: u32,
+}
+
+impl From<BlockLocator> for BestBlock {
+	fn from(locator: BlockLocator) -> Self {
+		Self { block_hash: locator.block_hash, height: locator.height }
 	}
 }
 

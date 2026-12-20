@@ -6,6 +6,8 @@
 // accordance with one or both of these licenses.
 
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use bitcoin::secp256k1::PublicKey;
@@ -38,15 +40,81 @@ use crate::logger::Logger;
 use crate::message_handler::NodeCustomMessageHandler;
 use crate::payment::PaymentDetails;
 
-/// A supertrait that requires that a type implements both [`KVStore`] and [`KVStoreSync`] at the
-/// same time.
-pub trait SyncAndAsyncKVStore: KVStore + KVStoreSync {}
+/// A supertrait that requires that a type implements both async and sync KV store operations
+/// in an object-safe way for LDK 0.3's RPITIT [`KVStore`].
+pub trait SyncAndAsyncKVStore: KVStoreSync {
+	/// Async read matching [`KVStore::read`].
+	fn read_async(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
+	) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, lightning::io::Error>> + Send + 'static>>;
+	/// Async write matching [`KVStore::write`].
+	fn write_async(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
+	) -> Pin<Box<dyn Future<Output = Result<(), lightning::io::Error>> + Send + 'static>>;
+	/// Async remove matching [`KVStore::remove`].
+	fn remove_async(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
+	) -> Pin<Box<dyn Future<Output = Result<(), lightning::io::Error>> + Send + 'static>>;
+	/// Async list matching [`KVStore::list`].
+	fn list_async(
+		&self, primary_namespace: &str, secondary_namespace: &str,
+	) -> Pin<Box<dyn Future<Output = Result<Vec<String>, lightning::io::Error>> + Send + 'static>>;
+}
 
 impl<T> SyncAndAsyncKVStore for T
 where
-	T: KVStore,
-	T: KVStoreSync,
+	T: KVStore + KVStoreSync,
 {
+	fn read_async(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
+	) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, lightning::io::Error>> + Send + 'static>> {
+		Box::pin(KVStore::read(self, primary_namespace, secondary_namespace, key))
+	}
+
+	fn write_async(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
+	) -> Pin<Box<dyn Future<Output = Result<(), lightning::io::Error>> + Send + 'static>> {
+		Box::pin(KVStore::write(self, primary_namespace, secondary_namespace, key, buf))
+	}
+
+	fn remove_async(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
+	) -> Pin<Box<dyn Future<Output = Result<(), lightning::io::Error>> + Send + 'static>> {
+		Box::pin(KVStore::remove(self, primary_namespace, secondary_namespace, key, lazy))
+	}
+
+	fn list_async(
+		&self, primary_namespace: &str, secondary_namespace: &str,
+	) -> Pin<Box<dyn Future<Output = Result<Vec<String>, lightning::io::Error>> + Send + 'static>>
+	{
+		Box::pin(KVStore::list(self, primary_namespace, secondary_namespace))
+	}
+}
+
+impl<'a> KVStore for dyn SyncAndAsyncKVStore + Sync + Send + 'a {
+	fn read(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
+	) -> impl Future<Output = Result<Vec<u8>, lightning::io::Error>> + Send + 'static {
+		SyncAndAsyncKVStore::read_async(self, primary_namespace, secondary_namespace, key)
+	}
+
+	fn write(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
+	) -> impl Future<Output = Result<(), lightning::io::Error>> + Send + 'static {
+		SyncAndAsyncKVStore::write_async(self, primary_namespace, secondary_namespace, key, buf)
+	}
+
+	fn remove(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
+	) -> impl Future<Output = Result<(), lightning::io::Error>> + Send + 'static {
+		SyncAndAsyncKVStore::remove_async(self, primary_namespace, secondary_namespace, key, lazy)
+	}
+
+	fn list(
+		&self, primary_namespace: &str, secondary_namespace: &str,
+	) -> impl Future<Output = Result<Vec<String>, lightning::io::Error>> + Send + 'static {
+		SyncAndAsyncKVStore::list_async(self, primary_namespace, secondary_namespace)
+	}
 }
 
 /// A type alias for [`SyncAndAsyncKVStore`] with `Sync`/`Send` markers;
@@ -86,7 +154,6 @@ pub(crate) type LiquidityManager = lightning_liquidity::LiquidityManager<
 	Arc<KeysManager>,
 	Arc<KeysManager>,
 	Arc<ChannelManager>,
-	Arc<ChainSource>,
 	Arc<DynStore>,
 	DefaultTimeProvider,
 	Arc<Broadcaster>,
@@ -121,7 +188,7 @@ pub(crate) type Scorer = CombinedScorer<Arc<Graph>, Arc<Logger>>;
 
 pub(crate) type Graph = gossip::NetworkGraph<Arc<Logger>>;
 
-pub(crate) type UtxoLookup = GossipVerifier<RuntimeSpawner, Arc<UtxoSourceClient>, Arc<Logger>>;
+pub(crate) type UtxoLookup = GossipVerifier<RuntimeSpawner, Arc<UtxoSourceClient>>;
 
 pub(crate) type P2PGossipSync =
 	lightning::routing::gossip::P2PGossipSync<Arc<Graph>, Arc<UtxoLookup>, Arc<Logger>>;
@@ -167,7 +234,7 @@ pub(crate) type Sweeper = OutputSweeper<
 pub(crate) type BumpTransactionEventHandler =
 	lightning::events::bump_transaction::BumpTransactionEventHandler<
 		Arc<Broadcaster>,
-		Arc<lightning::events::bump_transaction::Wallet<Arc<Wallet>, Arc<Logger>>>,
+		Arc<lightning::util::wallet_utils::Wallet<Arc<Wallet>, Arc<Logger>>>,
 		Arc<KeysManager>,
 		Arc<Logger>,
 	>;
@@ -382,10 +449,68 @@ pub struct ChannelDetails {
 	pub inbound_htlc_maximum_msat: Option<u64>,
 	/// Set of configurable parameters that affect channel operation.
 	pub config: ChannelConfig,
+	/// Cryptographic funding/commitment format of this channel (`P2wsh`, `P2tr`, `P2mrHybrid`,
+	/// `P2mrMusig2`, or `P2mrShrincs`).
+	pub channel_crypto_type: ChannelCryptoType,
+	/// True when this channel uses zero-fee TRUC v3 commitments with P2A anchors.
+	pub is_truc: bool,
+	/// Monotonic funding key rotation generation (`0` initially, incremented per PQ splice).
+	pub funding_gen: u32,
+	/// Remaining stateful SHRINCS signatures on the active funding key (when applicable).
+	pub shrincs_funding_remaining: Option<u64>,
+}
+
+/// Canonical cryptographic funding/commitment format of a Lightning channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ChannelCryptoType {
+	/// Classical BOLT 3 P2WSH channel (secp256k1 ECDSA).
+	P2wsh,
+	/// Simple Taproot Channel (P2TR, secp256k1 MuSig2).
+	P2tr,
+	/// BIP 360 Hashcover `0xc0` double-bagged 2-of-2 (`SHRINCS + secp256k1`) + TRUC v3 P2A.
+	P2mrHybrid,
+	/// BIP 360 Hashcover `0xc0` double-bagged 2-of-2 (`MuSig2 + SHRINCS`) + TRUC v3 P2A.
+	P2mrMusig2,
+	/// BIP 360 Hashcover `0xc0` pure SHRINCS post-quantum channel + TRUC v3 P2A.
+	P2mrShrincs,
+	/// BIP 360 Hashstone `0xc0` triple-bagged (`secp256k1 + P-521 + SHRINCS`) + TRUC v3 P2A.
+	P2mrTripleBagged,
+	/// BIP 360 Hashstone `0xc0` double-bagged (`P-521 + SHRINCS`) + TRUC v3 P2A.
+	P2mrP521Shrincs,
+	/// BIP 360 Hashstone `0xc0` stateless double-bagged (`secp256k1 + P-521`) + TRUC v3 P2A.
+	P2mrEccP521,
+	/// BIP 360 Hashstone `0xc0` stateless pure P-521 Schnorr + TRUC v3 P2A.
+	P2mrP521,
+	/// BIP 360 Hashstone `0xc0` 2-leaf tree (`secp256k1 + P-521` stateless normal path +
+	/// `SHRINCS` quantum-emergency fallback leaf) + TRUC v3 P2A.
+	P2mrHashstoneTree,
+}
+
+impl From<lightning::types::features::ChannelCryptoType> for ChannelCryptoType {
+	fn from(value: lightning::types::features::ChannelCryptoType) -> Self {
+		match value {
+			lightning::types::features::ChannelCryptoType::P2wsh => Self::P2wsh,
+			lightning::types::features::ChannelCryptoType::P2tr => Self::P2tr,
+			lightning::types::features::ChannelCryptoType::P2mrHybrid => Self::P2mrHybrid,
+			lightning::types::features::ChannelCryptoType::P2mrMusig2 => Self::P2mrMusig2,
+			lightning::types::features::ChannelCryptoType::P2mrShrincs => Self::P2mrShrincs,
+			lightning::types::features::ChannelCryptoType::P2mrTripleBagged => {
+				Self::P2mrTripleBagged
+			},
+			lightning::types::features::ChannelCryptoType::P2mrP521Shrincs => Self::P2mrP521Shrincs,
+			lightning::types::features::ChannelCryptoType::P2mrEccP521 => Self::P2mrEccP521,
+			lightning::types::features::ChannelCryptoType::P2mrP521 => Self::P2mrP521,
+			lightning::types::features::ChannelCryptoType::P2mrHashstoneTree => {
+				Self::P2mrHashstoneTree
+			},
+		}
+	}
 }
 
 impl From<LdkChannelDetails> for ChannelDetails {
 	fn from(value: LdkChannelDetails) -> Self {
+		let channel_crypto_type = value.channel_crypto_type().into();
+		let is_truc = value.is_truc();
 		ChannelDetails {
 			channel_id: value.channel_id,
 			counterparty_node_id: value.counterparty.node_id,
@@ -437,6 +562,10 @@ impl From<LdkChannelDetails> for ChannelDetails {
 			inbound_htlc_maximum_msat: value.inbound_htlc_maximum_msat,
 			// unwrap safety: `config` is only `None` for LDK objects serialized prior to 0.0.109.
 			config: value.config.map(|c| c.into()).unwrap(),
+			channel_crypto_type,
+			is_truc,
+			funding_gen: 0,
+			shrincs_funding_remaining: None,
 		}
 	}
 }
