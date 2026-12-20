@@ -10299,9 +10299,9 @@ extension OnchainAddressType: Equatable, Hashable {}
 public enum P2mrDescriptorPolicy {
     
     case hybrid
-    case tripleBagged
     case dualLeaf
     case hashstoneThreeLeaf
+    case tripleBagged
 }
 
 
@@ -10317,11 +10317,11 @@ public struct FfiConverterTypeP2mrDescriptorPolicy: FfiConverterRustBuffer {
         
         case 1: return .hybrid
         
-        case 2: return .tripleBagged
+        case 2: return .dualLeaf
         
-        case 3: return .dualLeaf
+        case 3: return .hashstoneThreeLeaf
         
-        case 4: return .hashstoneThreeLeaf
+        case 4: return .tripleBagged
         
         default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -10335,15 +10335,15 @@ public struct FfiConverterTypeP2mrDescriptorPolicy: FfiConverterRustBuffer {
             writeInt(&buf, Int32(1))
         
         
-        case .tripleBagged:
+        case .dualLeaf:
             writeInt(&buf, Int32(2))
         
         
-        case .dualLeaf:
+        case .hashstoneThreeLeaf:
             writeInt(&buf, Int32(3))
         
         
-        case .hashstoneThreeLeaf:
+        case .tripleBagged:
             writeInt(&buf, Int32(4))
         
         }
@@ -10377,10 +10377,10 @@ extension P2mrDescriptorPolicy: Equatable, Hashable {}
 public enum P2mrSpendPath {
     
     case hybrid
-    case tripleBagged
     case shrincs
     case ecc
     case p521
+    case tripleBagged
 }
 
 
@@ -10396,13 +10396,13 @@ public struct FfiConverterTypeP2mrSpendPath: FfiConverterRustBuffer {
         
         case 1: return .hybrid
         
-        case 2: return .tripleBagged
+        case 2: return .shrincs
         
-        case 3: return .shrincs
+        case 3: return .ecc
         
-        case 4: return .ecc
+        case 4: return .p521
         
-        case 5: return .p521
+        case 5: return .tripleBagged
         
         default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -10416,19 +10416,19 @@ public struct FfiConverterTypeP2mrSpendPath: FfiConverterRustBuffer {
             writeInt(&buf, Int32(1))
         
         
-        case .tripleBagged:
+        case .shrincs:
             writeInt(&buf, Int32(2))
         
         
-        case .shrincs:
+        case .ecc:
             writeInt(&buf, Int32(3))
         
         
-        case .ecc:
+        case .p521:
             writeInt(&buf, Int32(4))
         
         
-        case .p521:
+        case .tripleBagged:
             writeInt(&buf, Int32(5))
         
         }

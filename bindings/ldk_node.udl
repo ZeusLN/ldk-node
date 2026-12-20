@@ -309,17 +309,17 @@ enum OnchainAddressType {
 
 enum P2mrDescriptorPolicy {
 	"Hybrid",
-	"TripleBagged",
 	"DualLeaf",
 	"HashstoneThreeLeaf",
+	"TripleBagged",
 };
 
 enum P2mrSpendPath {
 	"Hybrid",
-	"TripleBagged",
 	"Shrincs",
 	"Ecc",
 	"P521",
+	"TripleBagged",
 };
 
 dictionary P2mrWalletConfig {

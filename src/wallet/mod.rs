@@ -351,9 +351,9 @@ impl Wallet {
 						*spend_path = new_spend_path;
 						Ok(())
 					},
-					P2mrSpendPath::Hybrid
-					| P2mrSpendPath::TripleBagged
-					| P2mrSpendPath::P521 => Err(Error::WalletOperationFailed),
+					P2mrSpendPath::Hybrid | P2mrSpendPath::TripleBagged | P2mrSpendPath::P521 => {
+						Err(Error::WalletOperationFailed)
+					},
 				},
 				P2mrDescriptorPolicy::HashstoneThreeLeaf => match new_spend_path {
 					P2mrSpendPath::Ecc | P2mrSpendPath::P521 | P2mrSpendPath::Shrincs => {
@@ -491,9 +491,7 @@ impl Wallet {
 					}
 					descriptor.max_weight_to_satisfy().map_err(|_| Error::WalletOperationFailed)
 				},
-				P2mrSpendPath::Hybrid
-				| P2mrSpendPath::TripleBagged
-				| P2mrSpendPath::Shrincs => {
+				P2mrSpendPath::Hybrid | P2mrSpendPath::TripleBagged | P2mrSpendPath::Shrincs => {
 					let sig_size = shrincs_signer
 						.max_next_signature_size(expected_inputs.max(1))
 						.map_err(|e| {

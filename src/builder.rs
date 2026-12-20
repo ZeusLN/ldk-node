@@ -1695,17 +1695,15 @@ fn build_with_store_internal(
 			log_error!(logger, "Failed to derive P-521 master key for triple-bagged P2MR: {}", e);
 			BuildError::WalletSetupFailed
 		})?;
-		let triple_p521_account =
-			bdk_wallet::p2mr::p521_account_xpub(&triple_p521_root, network_kind, 0).map_err(
-				|e| {
-					log_error!(
-						logger,
-						"Failed to derive P-521 account xpub for triple-bagged P2MR: {}",
-						e
-					);
-					BuildError::WalletSetupFailed
-				},
-			)?;
+		let triple_p521_account = bdk_wallet::p2mr::p521_account_xpub(
+			&triple_p521_root,
+			network_kind,
+			0,
+		)
+		.map_err(|e| {
+			log_error!(logger, "Failed to derive P-521 account xpub for triple-bagged P2MR: {}", e);
+			BuildError::WalletSetupFailed
+		})?;
 		let triple_receive_desc = format!(
 			"mr(multi_mr(3,{}/0/*,p521({}/0/*),shrincs({})))",
 			triple_account, triple_p521_account, triple_shrincs_pk
@@ -1727,8 +1725,8 @@ fn build_with_store_internal(
 			&mut triple_persister,
 			&logger,
 		)?;
-		let mut triple_state_store =
-			bdk_wallet::shrincs::FileStateStore::open(&state_dir).map_err(|e| {
+		let mut triple_state_store = bdk_wallet::shrincs::FileStateStore::open(&state_dir)
+			.map_err(|e| {
 				log_error!(
 					logger,
 					"Failed to open local SHRINCS state store for triple-bagged P2MR at {}: {}",
@@ -1737,11 +1735,10 @@ fn build_with_store_internal(
 				);
 				BuildError::StoragePathAccessFailed
 			})?;
-		let triple_existing_state =
-			triple_state_store.state(&triple_shrincs_pk).map_err(|e| {
-				log_error!(logger, "Failed to read triple-bagged SHRINCS state: {}", e);
-				BuildError::ReadFailed
-			})?;
+		let triple_existing_state = triple_state_store.state(&triple_shrincs_pk).map_err(|e| {
+			log_error!(logger, "Failed to read triple-bagged SHRINCS state: {}", e);
+			BuildError::ReadFailed
+		})?;
 		if triple_existing_state.is_none()
 			&& p2mr_cfg.register_fresh_shrincs_state
 			&& triple_wallet_was_created
@@ -2929,7 +2926,10 @@ mod tests {
 			// Combined outgoing node_announcement excess_data carries both TLVs in ascending order.
 			let excess = node.pq_node_announcement_excess_data();
 			assert_eq!(excess.len(), tlv.len() + gtlv.len());
-			assert_eq!(decode_mlkem768_node_tlv(&excess).unwrap().unwrap().as_slice(), pk.as_slice());
+			assert_eq!(
+				decode_mlkem768_node_tlv(&excess).unwrap().unwrap().as_slice(),
+				pk.as_slice()
+			);
 			assert_eq!(
 				crate::pq::decode_shrincs_gossip_node_tlv(&excess, &node.node_id())
 					.unwrap()

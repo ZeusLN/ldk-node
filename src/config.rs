@@ -121,12 +121,6 @@ pub enum P2mrDescriptorPolicy {
 	/// Either the classical secp256k1 leaf or the SHRINCS post-quantum leaf can spend
 	/// independently.
 	DualLeaf,
-	/// Single-leaf triple-bagged Hashstone policy:
-	/// `mr(multi_mr(3, <ecc>, p521(<p521>), shrincs(<pk>)))`.
-	///
-	/// Every spend requires ALL THREE signatures: secp256k1 BIP 340 Schnorr, P-521 (`secp521r1`),
-	/// and SHRINCS post-quantum, with no alternative spend leaf in the Merkle tree.
-	TripleBagged,
 	/// Three-leaf Hashstone policy: `mr({pk_mr(<ecc>/0/*), {pk_mr(p521(<p521>/0/*)), pk_mr(shrincs(<pk>))}})`.
 	///
 	/// Opt-in policy adding a fresh P-521 (`secp521r1`) key per address alongside a fresh
@@ -134,6 +128,12 @@ pub enum P2mrDescriptorPolicy {
 	/// via the shared SHRINCS key. Note: P-521 spends require a chain enforcing
 	/// `bip-p521-tapscript` (SHRINCSnet currently rejects P-521 spends as non-standard).
 	HashstoneThreeLeaf,
+	/// Single-leaf triple-bagged Hashstone policy:
+	/// `mr(multi_mr(3, <ecc>, p521(<p521>), shrincs(<pk>)))`.
+	///
+	/// Every spend requires ALL THREE signatures: secp256k1 BIP 340 Schnorr, P-521 (`secp521r1`),
+	/// and SHRINCS post-quantum, with no alternative spend leaf in the Merkle tree.
+	TripleBagged,
 }
 
 /// The spend path used when spending from a Pay-to-Merkle-Root (P2MR) wallet.
@@ -146,9 +146,6 @@ pub enum P2mrSpendPath {
 	/// back automatically to stateless SHRINCS signatures (5,777 bytes) when no local state exists
 	/// or the stateful tree is exhausted.
 	Hybrid,
-	/// Triple-bagged Hashstone spend: requires secp256k1, P-521, and SHRINCS signatures in the
-	/// single 3-of-3 leaf (`OP_CHECKSIG` + `OP_CHECKSIGADD` + `OP_CHECKSHRINCSADD`).
-	TripleBagged,
 	/// Spend through the SHRINCS post-quantum script leaf (`OP_CHECKSHRINCS`) in a dual-leaf or
 	/// three-leaf wallet.
 	///
@@ -162,6 +159,9 @@ pub enum P2mrSpendPath {
 	/// Spend through the Hashstone P-521 (`secp521r1`) Schnorr leaf (`OP_CHECKSIG`,
 	/// `key_version = 0x04`) in a [`P2mrDescriptorPolicy::HashstoneThreeLeaf`] wallet.
 	P521,
+	/// Triple-bagged Hashstone spend: requires secp256k1, P-521, and SHRINCS signatures in the
+	/// single 3-of-3 leaf (`OP_CHECKSIG` + `OP_CHECKSIGADD` + `OP_CHECKSHRINCSADD`).
+	TripleBagged,
 }
 
 /// Configuration for a Pay-to-Merkle-Root (P2MR, BIP 360) wallet with SHRINCS signing.
