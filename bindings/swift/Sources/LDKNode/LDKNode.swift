@@ -2918,6 +2918,10 @@ public protocol NodeProtocol : AnyObject {
     
     func payment(paymentId: PaymentId)  -> PaymentDetails?
     
+    func pqGossipNodeTlv()  -> Data?
+    
+    func pqGossipPubkey()  -> Data?
+    
     func pqMlkemPubkey()  -> Data?
     
     func pqNodeAnnouncementTlv()  -> Data?
@@ -3269,6 +3273,20 @@ open func payment(paymentId: PaymentId) -> PaymentDetails? {
     return try!  FfiConverterOptionTypePaymentDetails.lift(try! rustCall() {
     uniffi_ldk_node_fn_method_node_payment(self.uniffiClonePointer(),
         FfiConverterTypePaymentId.lower(paymentId),$0
+    )
+})
+}
+    
+open func pqGossipNodeTlv() -> Data? {
+    return try!  FfiConverterOptionData.lift(try! rustCall() {
+    uniffi_ldk_node_fn_method_node_pq_gossip_node_tlv(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+open func pqGossipPubkey() -> Data? {
+    return try!  FfiConverterOptionData.lift(try! rustCall() {
+    uniffi_ldk_node_fn_method_node_pq_gossip_pubkey(self.uniffiClonePointer(),$0
     )
 })
 }
@@ -14548,6 +14566,12 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ldk_node_checksum_method_node_payment() != 60296) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_ldk_node_checksum_method_node_pq_gossip_node_tlv() != 5595) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_ldk_node_checksum_method_node_pq_gossip_pubkey() != 40495) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ldk_node_checksum_method_node_pq_mlkem_pubkey() != 28463) {
