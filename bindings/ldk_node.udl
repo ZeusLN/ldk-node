@@ -110,6 +110,7 @@ interface Builder {
 	void set_custom_logger(LogWriter log_writer);
 	void set_network(Network network);
 	void set_p2mr_wallet(P2mrWalletConfig config);
+	void set_pq_p2p_config(PqP2pConfig config);
 	[Throws=BuildError]
 	void set_listening_addresses(sequence<SocketAddress> listening_addresses);
 	[Throws=BuildError]
@@ -151,6 +152,9 @@ interface Node {
 	sequence<SocketAddress>? listening_addresses();
 	sequence<SocketAddress>? announcement_addresses();
 	NodeAlias? node_alias();
+	PqP2pConfig pq_p2p_config();
+	bytes? pq_mlkem_pubkey();
+	bytes? pq_node_announcement_tlv();
 	Bolt11Payment bolt11_payment();
 	Bolt12Payment bolt12_payment();
 	SpontaneousPayment spontaneous_payment();
@@ -320,6 +324,24 @@ dictionary P2mrWalletConfig {
 	boolean register_fresh_shrincs_state;
 };
 
+enum PqTransportMode {
+	"ClassicalOnly",
+	"PqPreferredWithFallback",
+	"PqPreferredNoFallback",
+	"PqStrict",
+};
+
+enum PqOnionMode {
+	"ClassicalOnly",
+	"PqPreferred",
+	"PqStrict",
+};
+
+dictionary PqP2pConfig {
+	PqTransportMode transport_mode;
+	PqOnionMode onion_mode;
+};
+
 [Enum]
 interface ShrincsKeyState {
 	Stateful(u64 next_counter, u64 remaining);
@@ -485,6 +507,7 @@ enum BuildError {
 	"LoggerSetupFailed",
 	"NetworkMismatch",
 	"AsyncPaymentsConfigMismatch",
+	"InvalidPqP2pConfig",
 };
 
 [Trait]
