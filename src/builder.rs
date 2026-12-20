@@ -1524,6 +1524,28 @@ fn build_with_store_internal(
 				format!("mr(multi_mr(2,{}/1/*,shrincs({})))", account, shrincs_pk),
 				None,
 			),
+			P2mrDescriptorPolicy::TripleBagged => {
+				let p521_root = bdk_wallet::p2mr::p521_master(&seed_bytes).map_err(|e| {
+					log_error!(logger, "Failed to derive P-521 master key: {}", e);
+					BuildError::WalletSetupFailed
+				})?;
+				let p521_account = bdk_wallet::p2mr::p521_account_xpub(&p521_root, network_kind, 0)
+					.map_err(|e| {
+						log_error!(logger, "Failed to derive P-521 account xpub: {}", e);
+						BuildError::WalletSetupFailed
+					})?;
+				(
+					format!(
+						"mr(multi_mr(3,{}/0/*,p521({}/0/*),shrincs({})))",
+						account, p521_account, shrincs_pk
+					),
+					format!(
+						"mr(multi_mr(3,{}/1/*,p521({}/1/*),shrincs({})))",
+						account, p521_account, shrincs_pk
+					),
+					Some(p521_root),
+				)
+			},
 			P2mrDescriptorPolicy::DualLeaf => {
 				let (recv, chg) = bdk_wallet::p2mr::wallet_descriptors(&account, &shrincs_pk);
 				(recv, chg, None)
@@ -1545,12 +1567,15 @@ fn build_with_store_internal(
 		};
 		let initial_spend_path = match p2mr_cfg.descriptor_policy {
 			P2mrDescriptorPolicy::Hybrid => P2mrSpendPath::Hybrid,
+			P2mrDescriptorPolicy::TripleBagged => P2mrSpendPath::TripleBagged,
 			P2mrDescriptorPolicy::DualLeaf => match p2mr_cfg.default_spend_path {
-				P2mrSpendPath::Hybrid | P2mrSpendPath::P521 => P2mrSpendPath::Shrincs,
+				P2mrSpendPath::Hybrid | P2mrSpendPath::TripleBagged | P2mrSpendPath::P521 => {
+					P2mrSpendPath::Shrincs
+				},
 				other => other,
 			},
 			P2mrDescriptorPolicy::HashstoneThreeLeaf => match p2mr_cfg.default_spend_path {
-				P2mrSpendPath::Hybrid => P2mrSpendPath::Ecc,
+				P2mrSpendPath::Hybrid | P2mrSpendPath::TripleBagged => P2mrSpendPath::Ecc,
 				other => other,
 			},
 		};
@@ -1631,6 +1656,123 @@ fn build_with_store_internal(
 			Arc::clone(&logger),
 		);
 		wallet.set_p2mr_subwallet(Arc::new(p2mr_wallet));
+
+		// Also initialize an isolated Triple-Bagged Hashstone P2MR sub-wallet
+		// (`secp256k1 + P-521 + SHRINCS`) using dedicated account paths (`m/360'/coin'/2'` for
+		// ECC, `m/360'/coin'/0'` for P-521, and `m/360'/coin'/3'` for SHRINCS) so one node can
+		// offer SegWit (default), Double-Bagged P2MR, and Triple-Bagged P2MR side-by-side with
+		// independent local SHRINCS counter files.
+		let triple_acct_path_str = format!("m/360'/{}'/2'", coin_type);
+		let triple_acct_path = DerivationPath::from_str(&triple_acct_path_str).map_err(|e| {
+			log_error!(logger, "Failed to parse triple-bagged P2MR account path: {}", e);
+			BuildError::WalletSetupFailed
+		})?;
+		let triple_acct_xprv = xprv.derive_priv(&secp_wallet, &triple_acct_path).map_err(|e| {
+			log_error!(logger, "Failed to derive triple-bagged P2MR account key: {}", e);
+			BuildError::WalletSetupFailed
+		})?;
+		let triple_acct_xpub = Xpub::from_priv(&secp_wallet, &triple_acct_xprv);
+		let triple_account = format!("[{}/360'/{}'/2']{}", fp, coin_type, triple_acct_xpub);
+
+		let triple_shrincs_path_str = format!("m/360'/{}'/3'", coin_type);
+		let triple_shrincs_path =
+			DerivationPath::from_str(&triple_shrincs_path_str).map_err(|e| {
+				log_error!(logger, "Failed to parse triple-bagged SHRINCS path: {}", e);
+				BuildError::WalletSetupFailed
+			})?;
+		let triple_shrincs_seed =
+			bdk_wallet::shrincs::seed_from_xprv(&secp_wallet, &xprv, &triple_shrincs_path)
+				.map_err(|e| {
+					log_error!(logger, "Failed to derive triple-bagged SHRINCS seed: {}", e);
+					BuildError::WalletSetupFailed
+				})?;
+		let (triple_shrincs_sk, triple_shrincs_pk) =
+			bdk_wallet::shrincs::scheme::keygen(&triple_shrincs_seed, structure).map_err(|e| {
+				log_error!(logger, "Failed to generate triple-bagged SHRINCS key: {}", e);
+				BuildError::WalletSetupFailed
+			})?;
+		let triple_p521_root = bdk_wallet::p2mr::p521_master(&seed_bytes).map_err(|e| {
+			log_error!(logger, "Failed to derive P-521 master key for triple-bagged P2MR: {}", e);
+			BuildError::WalletSetupFailed
+		})?;
+		let triple_p521_account =
+			bdk_wallet::p2mr::p521_account_xpub(&triple_p521_root, network_kind, 0).map_err(
+				|e| {
+					log_error!(
+						logger,
+						"Failed to derive P-521 account xpub for triple-bagged P2MR: {}",
+						e
+					);
+					BuildError::WalletSetupFailed
+				},
+			)?;
+		let triple_receive_desc = format!(
+			"mr(multi_mr(3,{}/0/*,p521({}/0/*),shrincs({})))",
+			triple_account, triple_p521_account, triple_shrincs_pk
+		);
+		let triple_change_desc = format!(
+			"mr(multi_mr(3,{}/1/*,p521({}/1/*),shrincs({})))",
+			triple_account, triple_p521_account, triple_shrincs_pk
+		);
+		let mut triple_persister = KVStoreWalletPersister::new_with_secondary_namespace(
+			Arc::clone(&kv_store),
+			crate::io::BDK_WALLET_P2MR_TRIPLE_SECONDARY_NAMESPACE,
+			Arc::clone(&logger),
+		);
+		let (triple_bdk_wallet, triple_wallet_was_created) = load_or_create_bdk_wallet(
+			triple_receive_desc,
+			triple_change_desc,
+			config.network,
+			chain_tip_opt,
+			&mut triple_persister,
+			&logger,
+		)?;
+		let mut triple_state_store =
+			bdk_wallet::shrincs::FileStateStore::open(&state_dir).map_err(|e| {
+				log_error!(
+					logger,
+					"Failed to open local SHRINCS state store for triple-bagged P2MR at {}: {}",
+					state_dir.display(),
+					e
+				);
+				BuildError::StoragePathAccessFailed
+			})?;
+		let triple_existing_state =
+			triple_state_store.state(&triple_shrincs_pk).map_err(|e| {
+				log_error!(logger, "Failed to read triple-bagged SHRINCS state: {}", e);
+				BuildError::ReadFailed
+			})?;
+		if triple_existing_state.is_none()
+			&& p2mr_cfg.register_fresh_shrincs_state
+			&& triple_wallet_was_created
+		{
+			triple_state_store.register(&triple_shrincs_pk).map_err(|e| {
+				log_error!(logger, "Failed to register triple-bagged SHRINCS key state: {}", e);
+				BuildError::WriteFailed
+			})?;
+		}
+		let triple_shrincs_signer = bdk_wallet::shrincs::ShrincsSigner::new(
+			triple_shrincs_sk,
+			crate::wallet::ShrincsStateStore::File(triple_state_store),
+		);
+		let triple_signer = crate::wallet::WalletSigner::P2mr {
+			master_xprv: xprv,
+			p521_master: Some(triple_p521_root),
+			shrincs_signer: triple_shrincs_signer,
+			descriptor_policy: P2mrDescriptorPolicy::TripleBagged,
+			spend_path: P2mrSpendPath::TripleBagged,
+		};
+		let triple_wallet = Wallet::new(
+			triple_bdk_wallet,
+			triple_signer,
+			triple_persister,
+			Arc::clone(&tx_broadcaster),
+			Arc::clone(&fee_estimator),
+			Arc::clone(&payment_store),
+			Arc::clone(&config),
+			Arc::clone(&logger),
+		);
+		wallet.set_p2mr_triple_subwallet(Arc::new(triple_wallet));
 	}
 
 	let wallet = Arc::new(wallet);
@@ -2496,8 +2638,19 @@ mod tests {
 			});
 			let node =
 				builder.build_with_store(test_node_entropy(seed), Arc::clone(&kv_store_a)).unwrap();
-			let addr = node.onchain_payment().new_address().unwrap();
+			let default_addr = node.onchain_payment().new_address().unwrap();
+			assert!(default_addr.to_string().starts_with("tb1q"));
+			let addr = node
+				.onchain_payment()
+				.new_address_with_type(crate::config::OnchainAddressType::P2mr)
+				.unwrap();
 			assert!(addr.to_string().starts_with("tb1z"));
+			let triple_addr = node
+				.onchain_payment()
+				.new_address_with_type(crate::config::OnchainAddressType::P2mrTripleBagged)
+				.unwrap();
+			assert!(triple_addr.to_string().starts_with("tb1z"));
+			assert_ne!(addr, triple_addr);
 			assert_eq!(node.onchain_payment().p2mr_spend_path(), Some(P2mrSpendPath::Hybrid));
 			assert_eq!(
 				node.onchain_payment().shrincs_key_state(),
@@ -2643,14 +2796,22 @@ mod tests {
 				.build_with_store(test_node_entropy([56u8; 64]), Arc::clone(&kv_store))
 				.unwrap();
 			let default_addr = node.onchain_payment().new_address().unwrap();
-			let p2mr_addr =
-				node.onchain_payment().new_address_with_type(OnchainAddressType::P2mr).unwrap();
 			let wpkh_addr =
 				node.onchain_payment().new_address_with_type(OnchainAddressType::P2wpkh).unwrap();
-			assert!(default_addr.to_string().starts_with("tb1z"));
-			assert!(p2mr_addr.to_string().starts_with("tb1z"));
-			assert_ne!(default_addr, p2mr_addr);
+			let p2mr_addr =
+				node.onchain_payment().new_address_with_type(OnchainAddressType::P2mr).unwrap();
+			let triple_addr = node
+				.onchain_payment()
+				.new_address_with_type(OnchainAddressType::P2mrTripleBagged)
+				.unwrap();
+			// Default stays SegWit (P2WPKH), while both double-bagged and triple-bagged P2MR
+			// addresses are available on demand with distinct witness programs.
+			assert!(default_addr.to_string().starts_with("tb1q"));
 			assert!(wpkh_addr.to_string().starts_with("tb1q"));
+			assert_ne!(default_addr, wpkh_addr);
+			assert!(p2mr_addr.to_string().starts_with("tb1z"));
+			assert!(triple_addr.to_string().starts_with("tb1z"));
+			assert_ne!(p2mr_addr, triple_addr);
 		}
 	}
 
