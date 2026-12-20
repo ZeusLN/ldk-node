@@ -168,6 +168,8 @@ pub(crate) enum WalletSigner {
 	Bip84(KeyMapWrapper),
 	P2mr {
 		master_xprv: Xpriv,
+		p521_master:
+			Option<bdk_wallet::p2mr::p521_hd::hd::Node<bdk_wallet::p2mr::p521_hd::SigningKey>>,
 		shrincs_signer: ShrincsSigner<ShrincsStateStore>,
 		descriptor_policy: P2mrDescriptorPolicy,
 		spend_path: P2mrSpendPath,
@@ -324,13 +326,21 @@ impl Wallet {
 						Err(Error::WalletOperationFailed)
 					}
 				},
-				P2mrDescriptorPolicy::DualLeaf => {
-					if new_spend_path == P2mrSpendPath::Hybrid {
-						Err(Error::WalletOperationFailed)
-					} else {
+				P2mrDescriptorPolicy::DualLeaf => match new_spend_path {
+					P2mrSpendPath::Ecc | P2mrSpendPath::Shrincs => {
 						*spend_path = new_spend_path;
 						Ok(())
-					}
+					},
+					P2mrSpendPath::Hybrid | P2mrSpendPath::P521 => {
+						Err(Error::WalletOperationFailed)
+					},
+				},
+				P2mrDescriptorPolicy::HashstoneThreeLeaf => match new_spend_path {
+					P2mrSpendPath::Ecc | P2mrSpendPath::P521 | P2mrSpendPath::Shrincs => {
+						*spend_path = new_spend_path;
+						Ok(())
+					},
+					P2mrSpendPath::Hybrid => Err(Error::WalletOperationFailed),
 				},
 			},
 		}
@@ -402,6 +412,9 @@ impl Wallet {
 					P2mrSpendPath::Ecc => {
 						tx_builder.p2mr_ecc_spend();
 					},
+					P2mrSpendPath::P521 => {
+						tx_builder.p2mr_p521_spend();
+					},
 					P2mrSpendPath::Hybrid | P2mrSpendPath::Shrincs => {
 						let sig_size = shrincs_signer
 							.max_next_signature_size(expected_inputs.max(1))
@@ -442,9 +455,19 @@ impl Wallet {
 							return Ok(weight);
 						}
 					}
-					descriptor
-						.max_weight_to_satisfy()
-						.map_err(|_| Error::WalletOperationFailed)
+					descriptor.max_weight_to_satisfy().map_err(|_| Error::WalletOperationFailed)
+				},
+				P2mrSpendPath::P521 => {
+					if let Ok(bdk_wallet::miniscript::Descriptor::Mr(mr)) =
+						descriptor.at_derivation_index(0)
+					{
+						if let Some(weight) =
+							mr.weight_to_satisfy_with_keys(0, |key| key.p521().is_some())
+						{
+							return Ok(weight);
+						}
+					}
+					descriptor.max_weight_to_satisfy().map_err(|_| Error::WalletOperationFailed)
 				},
 				P2mrSpendPath::Hybrid | P2mrSpendPath::Shrincs => {
 					let sig_size = shrincs_signer
@@ -514,33 +537,56 @@ impl Wallet {
 					);
 				}
 			},
-			WalletSigner::P2mr { master_xprv, shrincs_signer, spend_path, .. } => match spend_path {
-				P2mrSpendPath::Hybrid => {
-					let mut aux = [0u8; 32];
-					rand::rng().fill_bytes(&mut aux);
-					if let Err(err) = bdk_wallet::p2mr::sign_ecc_xpriv(psbt, master_xprv, &aux) {
-						log_error!(self.logger, "Failed to sign P2MR hybrid ECC key: {}", err);
-						return Err(Error::OnchainTxSigningFailed);
-					}
-					if let Err(err) = bdk_wallet::p2mr::sign_shrincs(psbt, shrincs_signer) {
-						log_error!(self.logger, "Failed to sign P2MR hybrid SHRINCS key: {}", err);
-						return Err(Error::OnchainTxSigningFailed);
-					}
-				},
-				P2mrSpendPath::Ecc => {
-					let mut aux = [0u8; 32];
-					rand::rng().fill_bytes(&mut aux);
-					if let Err(err) = bdk_wallet::p2mr::sign_ecc_xpriv(psbt, master_xprv, &aux) {
-						log_error!(self.logger, "Failed to sign P2MR ECC PSBT: {}", err);
-						return Err(Error::OnchainTxSigningFailed);
-					}
-				},
-				P2mrSpendPath::Shrincs => {
-					if let Err(err) = bdk_wallet::p2mr::sign_shrincs(psbt, shrincs_signer) {
-						log_error!(self.logger, "Failed to sign P2MR SHRINCS PSBT: {}", err);
-						return Err(Error::OnchainTxSigningFailed);
-					}
-				},
+			WalletSigner::P2mr { master_xprv, p521_master, shrincs_signer, spend_path, .. } => {
+				match spend_path {
+					P2mrSpendPath::Hybrid => {
+						let mut aux = [0u8; 32];
+						rand::rng().fill_bytes(&mut aux);
+						if let Err(err) = bdk_wallet::p2mr::sign_ecc_xpriv(psbt, master_xprv, &aux)
+						{
+							log_error!(self.logger, "Failed to sign P2MR hybrid ECC key: {}", err);
+							return Err(Error::OnchainTxSigningFailed);
+						}
+						if let Err(err) = bdk_wallet::p2mr::sign_shrincs(psbt, shrincs_signer) {
+							log_error!(
+								self.logger,
+								"Failed to sign P2MR hybrid SHRINCS key: {}",
+								err
+							);
+							return Err(Error::OnchainTxSigningFailed);
+						}
+					},
+					P2mrSpendPath::Ecc => {
+						let mut aux = [0u8; 32];
+						rand::rng().fill_bytes(&mut aux);
+						if let Err(err) = bdk_wallet::p2mr::sign_ecc_xpriv(psbt, master_xprv, &aux)
+						{
+							log_error!(self.logger, "Failed to sign P2MR ECC PSBT: {}", err);
+							return Err(Error::OnchainTxSigningFailed);
+						}
+					},
+					P2mrSpendPath::P521 => {
+						let Some(p521_root) = p521_master.as_ref() else {
+							log_error!(
+								self.logger,
+								"P-521 spend requested without a P-521 master key"
+							);
+							return Err(Error::OnchainTxSigningFailed);
+						};
+						let mut aux = [0u8; 32];
+						rand::rng().fill_bytes(&mut aux);
+						if let Err(err) = bdk_wallet::p2mr::sign_p521_xpriv(psbt, p521_root, &aux) {
+							log_error!(self.logger, "Failed to sign P2MR P-521 PSBT: {}", err);
+							return Err(Error::OnchainTxSigningFailed);
+						}
+					},
+					P2mrSpendPath::Shrincs => {
+						if let Err(err) = bdk_wallet::p2mr::sign_shrincs(psbt, shrincs_signer) {
+							log_error!(self.logger, "Failed to sign P2MR SHRINCS PSBT: {}", err);
+							return Err(Error::OnchainTxSigningFailed);
+						}
+					},
+				}
 			},
 		}
 
@@ -2985,13 +3031,24 @@ mod tests {
 		let (shrincs_sk, shrincs_pk) =
 			bdk_wallet::shrincs::scheme::keygen(&shrincs_seed, structure).unwrap();
 
-		let (ext_desc, int_desc) = match policy {
+		let (ext_desc, int_desc, p521_master) = match policy {
 			P2mrDescriptorPolicy::Hybrid => (
 				format!("mr(multi_mr(2,{}/0/*,shrincs({})))", account, shrincs_pk),
 				format!("mr(multi_mr(2,{}/1/*,shrincs({})))", account, shrincs_pk),
+				None,
 			),
 			P2mrDescriptorPolicy::DualLeaf => {
-				bdk_wallet::p2mr::wallet_descriptors(&account, &shrincs_pk)
+				let (ext, int) = bdk_wallet::p2mr::wallet_descriptors(&account, &shrincs_pk);
+				(ext, int, None)
+			},
+			P2mrDescriptorPolicy::HashstoneThreeLeaf => {
+				let p521_root = bdk_wallet::p2mr::p521_master(&[42u8; 64]).unwrap();
+				let p521_account =
+					bdk_wallet::p2mr::p521_account_xpub(&p521_root, bitcoin::NetworkKind::Test, 0)
+						.unwrap();
+				let (ext, int) =
+					bdk_wallet::p2mr::wallet_descriptors_p521(&account, &p521_account, &shrincs_pk);
+				(ext, int, Some(p521_root))
 			},
 		};
 		let bdk_wallet = bdk_wallet::Wallet::create(ext_desc, int_desc)
@@ -3008,6 +3065,7 @@ mod tests {
 
 		let signer = super::WalletSigner::P2mr {
 			master_xprv,
+			p521_master,
 			shrincs_signer,
 			descriptor_policy: policy,
 			spend_path: default_spend_path,
@@ -3360,5 +3418,99 @@ mod tests {
 		assert_eq!(spend_r.shrincs_signatures.len(), 1);
 		assert_eq!(spend_r.shrincs_signatures[0].0, restored_pk);
 		assert_eq!(spend_r.shrincs_signatures[0].1, SignatureKind::Stateless);
+	}
+
+	#[tokio::test]
+	async fn p2mr_hashstone_three_leaf_spends_ecc_p521_and_shrincs() {
+		use crate::config::{P2mrDescriptorPolicy, P2mrSpendPath, ShrincsKeyState};
+		use bdk_wallet::p2mr::{verify_p2mr_input, P521_DRAFT, P521_SIGNATURE_SIZE};
+		use bdk_wallet::shrincs::counter_of;
+
+		// Default build enables p521-draft4 (132-byte signatures).
+		assert_eq!(P521_DRAFT, if cfg!(feature = "p521-draft4") { 4 } else { 6 });
+
+		let (wallet, shrincs_pk, structure) = new_p2mr_test_wallet_with_policy(
+			P2mrDescriptorPolicy::HashstoneThreeLeaf,
+			true,
+			P2mrSpendPath::Ecc,
+			4,
+		);
+		assert_eq!(wallet.p2mr_spend_path(), Some(P2mrSpendPath::Ecc));
+		assert!(wallet.set_p2mr_spend_path(P2mrSpendPath::Hybrid).is_err());
+
+		let coin1 = fund_wallet(&wallet, 100_000, 1);
+		let coin2 = fund_wallet(&wallet, 100_000, 2);
+		let coin3 = fund_wallet(&wallet, 100_000, 3);
+		let dest = wallet.get_new_address().unwrap();
+		assert!(dest.to_string().starts_with("bcrt1z"));
+
+		// 1. ECC leaf spend (depth 1 control block: 1 + 32 = 33 bytes).
+		wallet
+			.send_to_address(
+				&dest,
+				OnchainSendAmount::ExactRetainingReserve {
+					amount_sats: 50_000,
+					cur_anchor_reserve_sats: 0,
+				},
+				Some(FeeRate::from_sat_per_kwu(253)),
+				Some(vec![coin1]),
+			)
+			.unwrap();
+		let tx1 = wallet.broadcaster.get_broadcast_queue().await.try_recv().unwrap().remove(0);
+		let prevouts1 = prevouts_for_tx(&wallet, &tx1);
+		let spend1 = verify_p2mr_input(&tx1, 0, &prevouts1).expect("ECC leaf verifies");
+		assert!(spend1.shrincs_signatures.is_empty());
+		let wit1: Vec<&[u8]> = tx1.input[0].witness.iter().collect();
+		assert_eq!(wit1[0].len(), 64);
+		assert_eq!(wit1[2].len(), 1 + 32);
+
+		// 2. P-521 leaf spend (depth 2 control block: 1 + 64 = 65 bytes; 132B draft 4 sig).
+		wallet.set_p2mr_spend_path(P2mrSpendPath::P521).unwrap();
+		wallet
+			.send_to_address(
+				&dest,
+				OnchainSendAmount::ExactRetainingReserve {
+					amount_sats: 50_000,
+					cur_anchor_reserve_sats: 0,
+				},
+				Some(FeeRate::from_sat_per_kwu(253)),
+				Some(vec![coin2]),
+			)
+			.unwrap();
+		let tx2 = wallet.broadcaster.get_broadcast_queue().await.try_recv().unwrap().remove(0);
+		let prevouts2 = prevouts_for_tx(&wallet, &tx2);
+		let spend2 = verify_p2mr_input(&tx2, 0, &prevouts2).expect("P-521 leaf verifies");
+		assert!(spend2.shrincs_signatures.is_empty());
+		let wit2: Vec<&[u8]> = tx2.input[0].witness.iter().collect();
+		assert_eq!(wit2[0].len(), P521_SIGNATURE_SIZE);
+		assert_eq!(wit2[2].len(), 1 + 64);
+		assert_eq!(
+			wallet.shrincs_key_state(),
+			Ok(Some(ShrincsKeyState::Stateful { next_counter: 0, remaining: 16 }))
+		);
+
+		// 3. SHRINCS leaf spend (depth 2 control block, consumes counter 0).
+		wallet.set_p2mr_spend_path(P2mrSpendPath::Shrincs).unwrap();
+		wallet
+			.send_to_address(
+				&dest,
+				OnchainSendAmount::ExactRetainingReserve {
+					amount_sats: 50_000,
+					cur_anchor_reserve_sats: 0,
+				},
+				Some(FeeRate::from_sat_per_kwu(253)),
+				Some(vec![coin3]),
+			)
+			.unwrap();
+		let tx3 = wallet.broadcaster.get_broadcast_queue().await.try_recv().unwrap().remove(0);
+		let prevouts3 = prevouts_for_tx(&wallet, &tx3);
+		let spend3 = verify_p2mr_input(&tx3, 0, &prevouts3).expect("SHRINCS leaf verifies");
+		assert_eq!(spend3.shrincs_signatures.len(), 1);
+		assert_eq!(spend3.shrincs_signatures[0].0, shrincs_pk);
+		assert_eq!(counter_of(structure, spend3.shrincs_signatures[0].1), Some(0));
+		assert_eq!(
+			wallet.shrincs_key_state(),
+			Ok(Some(ShrincsKeyState::Stateful { next_counter: 1, remaining: 15 }))
+		);
 	}
 }

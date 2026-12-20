@@ -302,12 +302,14 @@ enum OnchainAddressType {
 enum P2mrDescriptorPolicy {
 	"Hybrid",
 	"DualLeaf",
+	"HashstoneThreeLeaf",
 };
 
 enum P2mrSpendPath {
 	"Hybrid",
 	"Shrincs",
 	"Ecc",
+	"P521",
 };
 
 dictionary P2mrWalletConfig {

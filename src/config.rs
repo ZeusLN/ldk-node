@@ -120,6 +120,13 @@ pub enum P2mrDescriptorPolicy {
 	/// Either the classical secp256k1 leaf or the SHRINCS post-quantum leaf can spend
 	/// independently.
 	DualLeaf,
+	/// Three-leaf Hashstone policy: `mr({pk_mr(<ecc>/0/*), {pk_mr(p521(<p521>/0/*)), pk_mr(shrincs(<pk>))}})`.
+	///
+	/// Opt-in policy adding a fresh P-521 (`secp521r1`) key per address alongside a fresh
+	/// secp256k1 key and a shared SHRINCS fallback key. Normal ECC spends do not link addresses
+	/// via the shared SHRINCS key. Note: P-521 spends require a chain enforcing
+	/// `bip-p521-tapscript` (SHRINCSnet currently rejects P-521 spends as non-standard).
+	HashstoneThreeLeaf,
 }
 
 /// The spend path used when spending from a Pay-to-Merkle-Root (P2MR) wallet.
@@ -132,15 +139,19 @@ pub enum P2mrSpendPath {
 	/// back automatically to stateless SHRINCS signatures (5,777 bytes) when no local state exists
 	/// or the stateful tree is exhausted.
 	Hybrid,
-	/// Spend through the SHRINCS post-quantum script leaf (`OP_CHECKSHRINCS`) in a dual-leaf
-	/// wallet.
+	/// Spend through the SHRINCS post-quantum script leaf (`OP_CHECKSHRINCS`) in a dual-leaf or
+	/// three-leaf wallet.
 	///
 	/// Uses compact stateful signatures when local counter state is available, and falls back
 	/// automatically to stateless signatures (5,777 bytes) when no local state exists or the
 	/// stateful tree is exhausted.
 	Shrincs,
-	/// Spend through the classical BIP 340 secp256k1 leaf (`OP_CHECKSIG`) in a dual-leaf wallet.
+	/// Spend through the classical BIP 340 secp256k1 leaf (`OP_CHECKSIG`) in a dual-leaf or
+	/// three-leaf wallet.
 	Ecc,
+	/// Spend through the Hashstone P-521 (`secp521r1`) Schnorr leaf (`OP_CHECKSIG`,
+	/// `key_version = 0x04`) in a [`P2mrDescriptorPolicy::HashstoneThreeLeaf`] wallet.
+	P521,
 }
 
 /// Configuration for a Pay-to-Merkle-Root (P2MR, BIP 360) wallet with SHRINCS signing.

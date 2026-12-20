@@ -5,7 +5,7 @@ authors = ["Elias Rohrer <dev@tnull.de>"]
 homepage = "https://lightningdevkit.org/"
 license = "MIT OR Apache-2.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.89"
 description = "A ready-to-go node implementation built using LDK."
 repository = "https://github.com/lightningdevkit/ldk-node/"
 readme = "README.md"
@@ -24,7 +24,11 @@ codegen-units = 1   # Reduce number of codegen units to increase optimizations.
 panic = 'abort'     # Abort on panic
 
 [features]
-default = []
+default = ["p521-draft4"]
+# Use libp521 draft 4 (132-byte signatures, verified by bip-p521-tapscript / rbitcoin today).
+p521-draft4 = ["bdk_wallet/p521-draft4"]
+# Derive draft 4 P-521 keys while signing draft 6 (131-byte) signatures.
+p521-hd-draft4 = ["bdk_wallet/p521-hd-draft4"]
 
 [dependencies]
 #lightning = { version = "0.2.0", features = ["std"] }
@@ -54,7 +58,7 @@ lightning-macros = { git = "https://github.com/ZeusLN/rust-lightning", rev = "41
 bdk_chain = { version = "0.23.0", default-features = false, features = ["std"] }
 bdk_esplora = { version = "0.22.0", default-features = false, features = ["async-https-rustls", "tokio"]}
 bdk_electrum = { version = "0.24.0", default-features = false, features = ["use-rustls-ring"]}
-bdk_wallet = { git = "https://github.com/SatoshiPortal/bdk-hashcover", rev = "30a15c6995f0318682f0fbda78baf60ad2d5305c", default-features = false, features = ["std"] }
+bdk_wallet = { git = "https://github.com/ZeusLN/bdk-hashstone", rev = "c064e1ec4e1f0011aec83c8a425a8f195d57a27f", default-features = false, features = ["std"] }
 
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rustls = { version = "0.23", default-features = false }
@@ -129,7 +133,7 @@ name = "payments"
 harness = false
 
 [patch.crates-io]
-miniscript = { git = "https://github.com/SatoshiPortal/bdk-hashcover", rev = "6db34cb14f8b40e9a9603f52b5036f554a472d39" }
+miniscript = { git = "https://github.com/ZeusLN/bdk-hashstone", rev = "44ef889c056756ba33de39ffda7307c3f4876b14" }
 
 #lightning = { path = "../rust-lightning/lightning" }
 #lightning-types = { path = "../rust-lightning/lightning-types" }

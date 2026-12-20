@@ -1460,19 +1460,39 @@ fn build_with_store_internal(
 				BuildError::WalletSetupFailed
 			})?;
 
-		let (receive_desc, change_desc) = match p2mr_cfg.descriptor_policy {
+		let (receive_desc, change_desc, p521_master) = match p2mr_cfg.descriptor_policy {
 			P2mrDescriptorPolicy::Hybrid => (
 				format!("mr(multi_mr(2,{}/0/*,shrincs({})))", account, shrincs_pk),
 				format!("mr(multi_mr(2,{}/1/*,shrincs({})))", account, shrincs_pk),
+				None,
 			),
 			P2mrDescriptorPolicy::DualLeaf => {
-				bdk_wallet::p2mr::wallet_descriptors(&account, &shrincs_pk)
+				let (recv, chg) = bdk_wallet::p2mr::wallet_descriptors(&account, &shrincs_pk);
+				(recv, chg, None)
+			},
+			P2mrDescriptorPolicy::HashstoneThreeLeaf => {
+				let p521_root = bdk_wallet::p2mr::p521_master(&seed_bytes).map_err(|e| {
+					log_error!(logger, "Failed to derive P-521 master key: {}", e);
+					BuildError::WalletSetupFailed
+				})?;
+				let p521_account = bdk_wallet::p2mr::p521_account_xpub(&p521_root, network_kind, 0)
+					.map_err(|e| {
+						log_error!(logger, "Failed to derive P-521 account xpub: {}", e);
+						BuildError::WalletSetupFailed
+					})?;
+				let (recv, chg) =
+					bdk_wallet::p2mr::wallet_descriptors_p521(&account, &p521_account, &shrincs_pk);
+				(recv, chg, Some(p521_root))
 			},
 		};
 		let initial_spend_path = match p2mr_cfg.descriptor_policy {
 			P2mrDescriptorPolicy::Hybrid => P2mrSpendPath::Hybrid,
 			P2mrDescriptorPolicy::DualLeaf => match p2mr_cfg.default_spend_path {
-				P2mrSpendPath::Hybrid => P2mrSpendPath::Shrincs,
+				P2mrSpendPath::Hybrid | P2mrSpendPath::P521 => P2mrSpendPath::Shrincs,
+				other => other,
+			},
+			P2mrDescriptorPolicy::HashstoneThreeLeaf => match p2mr_cfg.default_spend_path {
+				P2mrSpendPath::Hybrid => P2mrSpendPath::Ecc,
 				other => other,
 			},
 		};
@@ -1536,6 +1556,7 @@ fn build_with_store_internal(
 		);
 		let p2mr_signer = crate::wallet::WalletSigner::P2mr {
 			master_xprv: xprv,
+			p521_master,
 			shrincs_signer,
 			descriptor_policy: p2mr_cfg.descriptor_policy,
 			spend_path: initial_spend_path,
