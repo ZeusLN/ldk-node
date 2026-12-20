@@ -130,7 +130,8 @@ use config::{
 	STARTUP_FEE_RATE_RETRY_INITIAL_DELAY_SECS, STARTUP_FEE_RATE_RETRY_MAX_DELAY_SECS,
 };
 pub use config::{
-	OnchainAddressType, P2mrDescriptorPolicy, P2mrSpendPath, P2mrWalletConfig, ShrincsKeyState,
+	OnchainAddressType, P2mrDescriptorPolicy, P2mrSpendPath, P2mrWalletConfig, PqOnionMode,
+	PqP2pConfig, PqTransportMode, ShrincsKeyState,
 };
 use connection::ConnectionManager;
 pub use error::Error as NodeError;
@@ -227,6 +228,8 @@ pub struct Node {
 	node_metrics: Arc<RwLock<NodeMetrics>>,
 	om_mailbox: Option<Arc<OnionMessageMailbox>>,
 	async_payments_role: Option<AsyncPaymentsRole>,
+	pq_p2p_config: PqP2pConfig,
+	pq_transport_keypair: Option<Arc<crate::pq::PqTransportKeypair>>,
 }
 
 impl Node {
@@ -901,6 +904,36 @@ impl Node {
 	/// Returns our node alias.
 	pub fn node_alias(&self) -> Option<NodeAlias> {
 		self.config.node_alias
+	}
+
+	/// Returns the active Milestone M4 post-quantum P2P transport and onion routing configuration.
+	pub fn pq_p2p_config(&self) -> PqP2pConfig {
+		self.pq_p2p_config
+	}
+
+	/// Returns this node's 1,184-byte static FIPS 203 ML-KEM-768 encapsulation key when
+	/// post-quantum P2P or onion routing is enabled on Signet (SHRINCSnet) or Regtest.
+	///
+	/// Returns `None` when running in classical-only mode.
+	pub fn pq_mlkem_pubkey(&self) -> Option<Vec<u8>> {
+		self.pq_transport_keypair.as_ref().map(|kp| kp.encapsulation_key_bytes().to_vec())
+	}
+
+	/// Returns the canonical BigSize `node_announcement` TLV (`type = 65537`) encoding this
+	/// node's ML-KEM-768 encapsulation key for `UnsignedNodeAnnouncement::excess_data`.
+	///
+	/// Returns `None` when post-quantum P2P and onion routing are disabled.
+	pub fn pq_node_announcement_tlv(&self) -> Option<Vec<u8>> {
+		self.pq_transport_keypair
+			.as_ref()
+			.and_then(|kp| crate::pq::encode_mlkem768_node_tlv(&kp.encapsulation_key_bytes()).ok())
+	}
+
+	/// Returns this node's static FIPS 203 ML-KEM-768 keypair for hybrid BOLT 8 transport and
+	/// hybrid BOLT 4 onion peeling when PQ P2P/onion is enabled.
+	#[cfg(not(feature = "uniffi"))]
+	pub fn pq_transport_keypair(&self) -> Option<Arc<crate::pq::PqTransportKeypair>> {
+		self.pq_transport_keypair.clone()
 	}
 
 	/// Returns a payment handler allowing to create and pay [BOLT 11] invoices.

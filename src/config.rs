@@ -211,6 +211,83 @@ pub enum ShrincsKeyState {
 	Exhausted,
 }
 
+/// Outbound BOLT 8 P2P transport negotiation mode for Milestone M4 hybrid post-quantum links
+/// (`Noise_XK_secp256k1+MLKEM768_ChaChaPoly_SHA256`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PqTransportMode {
+	/// Always use classical BOLT 8 (`Noise_XK_secp256k1_ChaChaPoly_SHA256`).
+	#[default]
+	ClassicalOnly,
+	/// Prefer hybrid ML-KEM-768 transport when the peer advertises a valid ML-KEM-768 key,
+	/// falling back to classical BOLT 8 if unavailable.
+	PqPreferredWithFallback,
+	/// Prefer hybrid ML-KEM-768 transport without permitting silent classical downgrade.
+	PqPreferredNoFallback,
+	/// Require hybrid ML-KEM-768 transport; refuse connections to classical-only peers.
+	PqStrict,
+}
+
+impl From<PqTransportMode> for lightning::ln::pq_transport::PqTransportPolicy {
+	fn from(mode: PqTransportMode) -> Self {
+		match mode {
+			PqTransportMode::ClassicalOnly => Self::ClassicalOnly,
+			PqTransportMode::PqPreferredWithFallback => {
+				Self::PqPreferred { allow_classical_fallback: true }
+			},
+			PqTransportMode::PqPreferredNoFallback => {
+				Self::PqPreferred { allow_classical_fallback: false }
+			},
+			PqTransportMode::PqStrict => Self::PqStrict,
+		}
+	}
+}
+
+/// Outbound BOLT 4 onion routing mode for Milestone M4 hybrid post-quantum Sphinx packets
+/// (secp256k1 ECDH + FIPS 203 ML-KEM-768, tracking Delving Bitcoin #3473).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PqOnionMode {
+	/// Always construct classical BOLT 4 Sphinx onion packets.
+	#[default]
+	ClassicalOnly,
+	/// Prefer hybrid PQ onion packets when every hop on the route advertises
+	/// `option_pq_onion_mlkem` (`1008/1009`) and a valid ML-KEM-768 key; otherwise fall back
+	/// to classical Sphinx.
+	PqPreferred,
+	/// Require hybrid PQ onion routing on every hop; fail route construction if any hop lacks
+	/// PQ onion support.
+	PqStrict,
+}
+
+impl From<PqOnionMode> for lightning::ln::pq_onion::PqOnionPolicy {
+	fn from(mode: PqOnionMode) -> Self {
+		match mode {
+			PqOnionMode::ClassicalOnly => Self::ClassicalOnly,
+			PqOnionMode::PqPreferred => Self::PqOnionPreferred,
+			PqOnionMode::PqStrict => Self::PqOnionStrict,
+		}
+	}
+}
+
+/// Configuration for Milestone M4 hybrid post-quantum P2P transport and onion routing.
+///
+/// Experimental post-quantum P2P and onion modes are restricted to Signet (SHRINCSnet) and
+/// Regtest; configuring non-classical policies on mainnet or testnet is rejected during build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PqP2pConfig {
+	/// Outbound BOLT 8 P2P transport policy. Defaults to [`PqTransportMode::ClassicalOnly`].
+	pub transport_mode: PqTransportMode,
+	/// Outbound BOLT 4 onion routing policy. Defaults to [`PqOnionMode::ClassicalOnly`].
+	pub onion_mode: PqOnionMode,
+}
+
+impl PqP2pConfig {
+	/// Returns `true` if either hybrid PQ transport or hybrid PQ onion routing is enabled.
+	pub fn is_pq_enabled(&self) -> bool {
+		!matches!(self.transport_mode, PqTransportMode::ClassicalOnly)
+			|| !matches!(self.onion_mode, PqOnionMode::ClassicalOnly)
+	}
+}
+
 /// The length in bytes of our wallets' keys seed.
 pub const WALLET_KEYS_SEED_LEN: usize = 64;
 
