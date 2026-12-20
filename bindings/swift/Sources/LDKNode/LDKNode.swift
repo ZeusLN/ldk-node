@@ -2913,7 +2913,7 @@ public protocol NodeProtocol : AnyObject {
     
     func resetNetworkGraph() throws 
     
-    func signMessage(msg: [UInt8])  -> String
+    func signMessage(msg: [UInt8]) throws  -> String
     
     func spliceIn(userChannelId: UserChannelId, counterpartyNodeId: PublicKey, spliceAmountSats: UInt64, minFeeRate: FeeRate?) throws 
     
@@ -3271,8 +3271,8 @@ open func resetNetworkGraph()throws  {try rustCallWithError(FfiConverterTypeNode
 }
 }
     
-open func signMessage(msg: [UInt8]) -> String {
-    return try!  FfiConverterString.lift(try! rustCall() {
+open func signMessage(msg: [UInt8])throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNodeError.lift) {
     uniffi_ldk_node_fn_method_node_sign_message(self.uniffiClonePointer(),
         FfiConverterSequenceUInt8.lower(msg),$0
     )
@@ -5169,10 +5169,14 @@ public struct ChannelDetails {
     public var inboundHtlcMinimumMsat: UInt64
     public var inboundHtlcMaximumMsat: UInt64?
     public var config: ChannelConfig
+    public var channelCryptoType: ChannelCryptoType
+    public var isTruc: Bool
+    public var fundingGen: UInt32
+    public var shrincsFundingRemaining: UInt64?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(channelId: ChannelId, counterpartyNodeId: PublicKey, fundingTxo: OutPoint?, fundingRedeemScript: ScriptBuf?, shortChannelId: UInt64?, outboundScidAlias: UInt64?, inboundScidAlias: UInt64?, channelValueSats: UInt64, unspendablePunishmentReserve: UInt64?, userChannelId: UserChannelId, feerateSatPer1000Weight: UInt32, outboundCapacityMsat: UInt64, inboundCapacityMsat: UInt64, confirmationsRequired: UInt32?, confirmations: UInt32?, isOutbound: Bool, isChannelReady: Bool, isUsable: Bool, isAnnounced: Bool, cltvExpiryDelta: UInt16?, counterpartyUnspendablePunishmentReserve: UInt64, counterpartyOutboundHtlcMinimumMsat: UInt64?, counterpartyOutboundHtlcMaximumMsat: UInt64?, counterpartyForwardingInfoFeeBaseMsat: UInt32?, counterpartyForwardingInfoFeeProportionalMillionths: UInt32?, counterpartyForwardingInfoCltvExpiryDelta: UInt16?, nextOutboundHtlcLimitMsat: UInt64, nextOutboundHtlcMinimumMsat: UInt64, forceCloseSpendDelay: UInt16?, inboundHtlcMinimumMsat: UInt64, inboundHtlcMaximumMsat: UInt64?, config: ChannelConfig) {
+    public init(channelId: ChannelId, counterpartyNodeId: PublicKey, fundingTxo: OutPoint?, fundingRedeemScript: ScriptBuf?, shortChannelId: UInt64?, outboundScidAlias: UInt64?, inboundScidAlias: UInt64?, channelValueSats: UInt64, unspendablePunishmentReserve: UInt64?, userChannelId: UserChannelId, feerateSatPer1000Weight: UInt32, outboundCapacityMsat: UInt64, inboundCapacityMsat: UInt64, confirmationsRequired: UInt32?, confirmations: UInt32?, isOutbound: Bool, isChannelReady: Bool, isUsable: Bool, isAnnounced: Bool, cltvExpiryDelta: UInt16?, counterpartyUnspendablePunishmentReserve: UInt64, counterpartyOutboundHtlcMinimumMsat: UInt64?, counterpartyOutboundHtlcMaximumMsat: UInt64?, counterpartyForwardingInfoFeeBaseMsat: UInt32?, counterpartyForwardingInfoFeeProportionalMillionths: UInt32?, counterpartyForwardingInfoCltvExpiryDelta: UInt16?, nextOutboundHtlcLimitMsat: UInt64, nextOutboundHtlcMinimumMsat: UInt64, forceCloseSpendDelay: UInt16?, inboundHtlcMinimumMsat: UInt64, inboundHtlcMaximumMsat: UInt64?, config: ChannelConfig, channelCryptoType: ChannelCryptoType, isTruc: Bool, fundingGen: UInt32, shrincsFundingRemaining: UInt64?) {
         self.channelId = channelId
         self.counterpartyNodeId = counterpartyNodeId
         self.fundingTxo = fundingTxo
@@ -5205,6 +5209,10 @@ public struct ChannelDetails {
         self.inboundHtlcMinimumMsat = inboundHtlcMinimumMsat
         self.inboundHtlcMaximumMsat = inboundHtlcMaximumMsat
         self.config = config
+        self.channelCryptoType = channelCryptoType
+        self.isTruc = isTruc
+        self.fundingGen = fundingGen
+        self.shrincsFundingRemaining = shrincsFundingRemaining
     }
 }
 
@@ -5308,6 +5316,18 @@ extension ChannelDetails: Equatable, Hashable {
         if lhs.config != rhs.config {
             return false
         }
+        if lhs.channelCryptoType != rhs.channelCryptoType {
+            return false
+        }
+        if lhs.isTruc != rhs.isTruc {
+            return false
+        }
+        if lhs.fundingGen != rhs.fundingGen {
+            return false
+        }
+        if lhs.shrincsFundingRemaining != rhs.shrincsFundingRemaining {
+            return false
+        }
         return true
     }
 
@@ -5344,6 +5364,10 @@ extension ChannelDetails: Equatable, Hashable {
         hasher.combine(inboundHtlcMinimumMsat)
         hasher.combine(inboundHtlcMaximumMsat)
         hasher.combine(config)
+        hasher.combine(channelCryptoType)
+        hasher.combine(isTruc)
+        hasher.combine(fundingGen)
+        hasher.combine(shrincsFundingRemaining)
     }
 }
 
@@ -5386,7 +5410,11 @@ public struct FfiConverterTypeChannelDetails: FfiConverterRustBuffer {
                 forceCloseSpendDelay: FfiConverterOptionUInt16.read(from: &buf), 
                 inboundHtlcMinimumMsat: FfiConverterUInt64.read(from: &buf), 
                 inboundHtlcMaximumMsat: FfiConverterOptionUInt64.read(from: &buf), 
-                config: FfiConverterTypeChannelConfig.read(from: &buf)
+                config: FfiConverterTypeChannelConfig.read(from: &buf), 
+                channelCryptoType: FfiConverterTypeChannelCryptoType.read(from: &buf), 
+                isTruc: FfiConverterBool.read(from: &buf), 
+                fundingGen: FfiConverterUInt32.read(from: &buf), 
+                shrincsFundingRemaining: FfiConverterOptionUInt64.read(from: &buf)
         )
     }
 
@@ -5423,6 +5451,10 @@ public struct FfiConverterTypeChannelDetails: FfiConverterRustBuffer {
         FfiConverterUInt64.write(value.inboundHtlcMinimumMsat, into: &buf)
         FfiConverterOptionUInt64.write(value.inboundHtlcMaximumMsat, into: &buf)
         FfiConverterTypeChannelConfig.write(value.config, into: &buf)
+        FfiConverterTypeChannelCryptoType.write(value.channelCryptoType, into: &buf)
+        FfiConverterBool.write(value.isTruc, into: &buf)
+        FfiConverterUInt32.write(value.fundingGen, into: &buf)
+        FfiConverterOptionUInt64.write(value.shrincsFundingRemaining, into: &buf)
     }
 }
 
@@ -8269,6 +8301,126 @@ extension BuildError: Foundation.LocalizedError {
 // Note that we don't yet support `indirect` for enums.
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 
+public enum ChannelCryptoType {
+    
+    case p2wsh
+    case p2tr
+    case p2mrHybrid
+    case p2mrMusig2
+    case p2mrShrincs
+    case p2mrTripleBagged
+    case p2mrP521Shrincs
+    case p2mrEccP521
+    case p2mrP521
+    case p2mrHashstoneTree
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeChannelCryptoType: FfiConverterRustBuffer {
+    typealias SwiftType = ChannelCryptoType
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ChannelCryptoType {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .p2wsh
+        
+        case 2: return .p2tr
+        
+        case 3: return .p2mrHybrid
+        
+        case 4: return .p2mrMusig2
+        
+        case 5: return .p2mrShrincs
+        
+        case 6: return .p2mrTripleBagged
+        
+        case 7: return .p2mrP521Shrincs
+        
+        case 8: return .p2mrEccP521
+        
+        case 9: return .p2mrP521
+        
+        case 10: return .p2mrHashstoneTree
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: ChannelCryptoType, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .p2wsh:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .p2tr:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .p2mrHybrid:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .p2mrMusig2:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .p2mrShrincs:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .p2mrTripleBagged:
+            writeInt(&buf, Int32(6))
+        
+        
+        case .p2mrP521Shrincs:
+            writeInt(&buf, Int32(7))
+        
+        
+        case .p2mrEccP521:
+            writeInt(&buf, Int32(8))
+        
+        
+        case .p2mrP521:
+            writeInt(&buf, Int32(9))
+        
+        
+        case .p2mrHashstoneTree:
+            writeInt(&buf, Int32(10))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeChannelCryptoType_lift(_ buf: RustBuffer) throws -> ChannelCryptoType {
+    return try FfiConverterTypeChannelCryptoType.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeChannelCryptoType_lower(_ value: ChannelCryptoType) -> RustBuffer {
+    return FfiConverterTypeChannelCryptoType.lower(value)
+}
+
+
+
+extension ChannelCryptoType: Equatable, Hashable {}
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 public enum ClosureReason {
     
     case counterpartyForceClosed(peerMsg: UntrustedString
@@ -8848,6 +9000,7 @@ extension Event: Equatable, Hashable {}
 public enum Lsps1PaymentState {
     
     case expectPayment
+    case hold
     case paid
     case refunded
 }
@@ -8865,9 +9018,11 @@ public struct FfiConverterTypeLSPS1PaymentState: FfiConverterRustBuffer {
         
         case 1: return .expectPayment
         
-        case 2: return .paid
+        case 2: return .hold
         
-        case 3: return .refunded
+        case 3: return .paid
+        
+        case 4: return .refunded
         
         default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -8881,12 +9036,16 @@ public struct FfiConverterTypeLSPS1PaymentState: FfiConverterRustBuffer {
             writeInt(&buf, Int32(1))
         
         
-        case .paid:
+        case .hold:
             writeInt(&buf, Int32(2))
         
         
-        case .refunded:
+        case .paid:
             writeInt(&buf, Int32(3))
+        
+        
+        case .refunded:
+            writeInt(&buf, Int32(4))
         
         }
     }
@@ -9408,6 +9567,8 @@ public enum NodeError {
     
     case OnchainTxSigningFailed(message: String)
     
+    case MessageSigningFailed(message: String)
+    
     case TxSyncFailed(message: String)
     
     case TxSyncTimeout(message: String)
@@ -9578,143 +9739,147 @@ public struct FfiConverterTypeNodeError: FfiConverterRustBuffer {
             message: try FfiConverterString.read(from: &buf)
         )
         
-        case 22: return .TxSyncFailed(
+        case 22: return .MessageSigningFailed(
             message: try FfiConverterString.read(from: &buf)
         )
         
-        case 23: return .TxSyncTimeout(
+        case 23: return .TxSyncFailed(
             message: try FfiConverterString.read(from: &buf)
         )
         
-        case 24: return .GossipUpdateFailed(
+        case 24: return .TxSyncTimeout(
             message: try FfiConverterString.read(from: &buf)
         )
         
-        case 25: return .GossipUpdateTimeout(
+        case 25: return .GossipUpdateFailed(
             message: try FfiConverterString.read(from: &buf)
         )
         
-        case 26: return .LiquidityRequestFailed(
+        case 26: return .GossipUpdateTimeout(
             message: try FfiConverterString.read(from: &buf)
         )
         
-        case 27: return .UriParameterParsingFailed(
+        case 27: return .LiquidityRequestFailed(
             message: try FfiConverterString.read(from: &buf)
         )
         
-        case 28: return .InvalidAddress(
+        case 28: return .UriParameterParsingFailed(
             message: try FfiConverterString.read(from: &buf)
         )
         
-        case 29: return .InvalidSocketAddress(
+        case 29: return .InvalidAddress(
             message: try FfiConverterString.read(from: &buf)
         )
         
-        case 30: return .InvalidPublicKey(
+        case 30: return .InvalidSocketAddress(
             message: try FfiConverterString.read(from: &buf)
         )
         
-        case 31: return .InvalidSecretKey(
+        case 31: return .InvalidPublicKey(
             message: try FfiConverterString.read(from: &buf)
         )
         
-        case 32: return .InvalidOfferId(
+        case 32: return .InvalidSecretKey(
             message: try FfiConverterString.read(from: &buf)
         )
         
-        case 33: return .InvalidNodeId(
+        case 33: return .InvalidOfferId(
             message: try FfiConverterString.read(from: &buf)
         )
         
-        case 34: return .InvalidPaymentId(
+        case 34: return .InvalidNodeId(
             message: try FfiConverterString.read(from: &buf)
         )
         
-        case 35: return .InvalidPaymentHash(
+        case 35: return .InvalidPaymentId(
             message: try FfiConverterString.read(from: &buf)
         )
         
-        case 36: return .InvalidPaymentPreimage(
+        case 36: return .InvalidPaymentHash(
             message: try FfiConverterString.read(from: &buf)
         )
         
-        case 37: return .InvalidPaymentSecret(
+        case 37: return .InvalidPaymentPreimage(
             message: try FfiConverterString.read(from: &buf)
         )
         
-        case 38: return .InvalidAmount(
+        case 38: return .InvalidPaymentSecret(
             message: try FfiConverterString.read(from: &buf)
         )
         
-        case 39: return .InvalidInvoice(
+        case 39: return .InvalidAmount(
             message: try FfiConverterString.read(from: &buf)
         )
         
-        case 40: return .InvalidOffer(
+        case 40: return .InvalidInvoice(
             message: try FfiConverterString.read(from: &buf)
         )
         
-        case 41: return .InvalidRefund(
+        case 41: return .InvalidOffer(
             message: try FfiConverterString.read(from: &buf)
         )
         
-        case 42: return .InvalidChannelId(
+        case 42: return .InvalidRefund(
             message: try FfiConverterString.read(from: &buf)
         )
         
-        case 43: return .InvalidNetwork(
+        case 43: return .InvalidChannelId(
             message: try FfiConverterString.read(from: &buf)
         )
         
-        case 44: return .InvalidUri(
+        case 44: return .InvalidNetwork(
             message: try FfiConverterString.read(from: &buf)
         )
         
-        case 45: return .InvalidQuantity(
+        case 45: return .InvalidUri(
             message: try FfiConverterString.read(from: &buf)
         )
         
-        case 46: return .InvalidNodeAlias(
+        case 46: return .InvalidQuantity(
             message: try FfiConverterString.read(from: &buf)
         )
         
-        case 47: return .InvalidDateTime(
+        case 47: return .InvalidNodeAlias(
             message: try FfiConverterString.read(from: &buf)
         )
         
-        case 48: return .InvalidFeeRate(
+        case 48: return .InvalidDateTime(
             message: try FfiConverterString.read(from: &buf)
         )
         
-        case 49: return .InvalidScriptPubKey(
+        case 49: return .InvalidFeeRate(
             message: try FfiConverterString.read(from: &buf)
         )
         
-        case 50: return .DuplicatePayment(
+        case 50: return .InvalidScriptPubKey(
             message: try FfiConverterString.read(from: &buf)
         )
         
-        case 51: return .UnsupportedCurrency(
+        case 51: return .DuplicatePayment(
             message: try FfiConverterString.read(from: &buf)
         )
         
-        case 52: return .InsufficientFunds(
+        case 52: return .UnsupportedCurrency(
             message: try FfiConverterString.read(from: &buf)
         )
         
-        case 53: return .LiquiditySourceUnavailable(
+        case 53: return .InsufficientFunds(
             message: try FfiConverterString.read(from: &buf)
         )
         
-        case 54: return .LiquidityFeeTooHigh(
+        case 54: return .LiquiditySourceUnavailable(
             message: try FfiConverterString.read(from: &buf)
         )
         
-        case 55: return .InvalidBlindedPaths(
+        case 55: return .LiquidityFeeTooHigh(
             message: try FfiConverterString.read(from: &buf)
         )
         
-        case 56: return .AsyncPaymentServicesDisabled(
+        case 56: return .InvalidBlindedPaths(
+            message: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 57: return .AsyncPaymentServicesDisabled(
             message: try FfiConverterString.read(from: &buf)
         )
         
@@ -9771,76 +9936,78 @@ public struct FfiConverterTypeNodeError: FfiConverterRustBuffer {
             writeInt(&buf, Int32(20))
         case .OnchainTxSigningFailed(_ /* message is ignored*/):
             writeInt(&buf, Int32(21))
-        case .TxSyncFailed(_ /* message is ignored*/):
+        case .MessageSigningFailed(_ /* message is ignored*/):
             writeInt(&buf, Int32(22))
-        case .TxSyncTimeout(_ /* message is ignored*/):
+        case .TxSyncFailed(_ /* message is ignored*/):
             writeInt(&buf, Int32(23))
-        case .GossipUpdateFailed(_ /* message is ignored*/):
+        case .TxSyncTimeout(_ /* message is ignored*/):
             writeInt(&buf, Int32(24))
-        case .GossipUpdateTimeout(_ /* message is ignored*/):
+        case .GossipUpdateFailed(_ /* message is ignored*/):
             writeInt(&buf, Int32(25))
-        case .LiquidityRequestFailed(_ /* message is ignored*/):
+        case .GossipUpdateTimeout(_ /* message is ignored*/):
             writeInt(&buf, Int32(26))
-        case .UriParameterParsingFailed(_ /* message is ignored*/):
+        case .LiquidityRequestFailed(_ /* message is ignored*/):
             writeInt(&buf, Int32(27))
-        case .InvalidAddress(_ /* message is ignored*/):
+        case .UriParameterParsingFailed(_ /* message is ignored*/):
             writeInt(&buf, Int32(28))
-        case .InvalidSocketAddress(_ /* message is ignored*/):
+        case .InvalidAddress(_ /* message is ignored*/):
             writeInt(&buf, Int32(29))
-        case .InvalidPublicKey(_ /* message is ignored*/):
+        case .InvalidSocketAddress(_ /* message is ignored*/):
             writeInt(&buf, Int32(30))
-        case .InvalidSecretKey(_ /* message is ignored*/):
+        case .InvalidPublicKey(_ /* message is ignored*/):
             writeInt(&buf, Int32(31))
-        case .InvalidOfferId(_ /* message is ignored*/):
+        case .InvalidSecretKey(_ /* message is ignored*/):
             writeInt(&buf, Int32(32))
-        case .InvalidNodeId(_ /* message is ignored*/):
+        case .InvalidOfferId(_ /* message is ignored*/):
             writeInt(&buf, Int32(33))
-        case .InvalidPaymentId(_ /* message is ignored*/):
+        case .InvalidNodeId(_ /* message is ignored*/):
             writeInt(&buf, Int32(34))
-        case .InvalidPaymentHash(_ /* message is ignored*/):
+        case .InvalidPaymentId(_ /* message is ignored*/):
             writeInt(&buf, Int32(35))
-        case .InvalidPaymentPreimage(_ /* message is ignored*/):
+        case .InvalidPaymentHash(_ /* message is ignored*/):
             writeInt(&buf, Int32(36))
-        case .InvalidPaymentSecret(_ /* message is ignored*/):
+        case .InvalidPaymentPreimage(_ /* message is ignored*/):
             writeInt(&buf, Int32(37))
-        case .InvalidAmount(_ /* message is ignored*/):
+        case .InvalidPaymentSecret(_ /* message is ignored*/):
             writeInt(&buf, Int32(38))
-        case .InvalidInvoice(_ /* message is ignored*/):
+        case .InvalidAmount(_ /* message is ignored*/):
             writeInt(&buf, Int32(39))
-        case .InvalidOffer(_ /* message is ignored*/):
+        case .InvalidInvoice(_ /* message is ignored*/):
             writeInt(&buf, Int32(40))
-        case .InvalidRefund(_ /* message is ignored*/):
+        case .InvalidOffer(_ /* message is ignored*/):
             writeInt(&buf, Int32(41))
-        case .InvalidChannelId(_ /* message is ignored*/):
+        case .InvalidRefund(_ /* message is ignored*/):
             writeInt(&buf, Int32(42))
-        case .InvalidNetwork(_ /* message is ignored*/):
+        case .InvalidChannelId(_ /* message is ignored*/):
             writeInt(&buf, Int32(43))
-        case .InvalidUri(_ /* message is ignored*/):
+        case .InvalidNetwork(_ /* message is ignored*/):
             writeInt(&buf, Int32(44))
-        case .InvalidQuantity(_ /* message is ignored*/):
+        case .InvalidUri(_ /* message is ignored*/):
             writeInt(&buf, Int32(45))
-        case .InvalidNodeAlias(_ /* message is ignored*/):
+        case .InvalidQuantity(_ /* message is ignored*/):
             writeInt(&buf, Int32(46))
-        case .InvalidDateTime(_ /* message is ignored*/):
+        case .InvalidNodeAlias(_ /* message is ignored*/):
             writeInt(&buf, Int32(47))
-        case .InvalidFeeRate(_ /* message is ignored*/):
+        case .InvalidDateTime(_ /* message is ignored*/):
             writeInt(&buf, Int32(48))
-        case .InvalidScriptPubKey(_ /* message is ignored*/):
+        case .InvalidFeeRate(_ /* message is ignored*/):
             writeInt(&buf, Int32(49))
-        case .DuplicatePayment(_ /* message is ignored*/):
+        case .InvalidScriptPubKey(_ /* message is ignored*/):
             writeInt(&buf, Int32(50))
-        case .UnsupportedCurrency(_ /* message is ignored*/):
+        case .DuplicatePayment(_ /* message is ignored*/):
             writeInt(&buf, Int32(51))
-        case .InsufficientFunds(_ /* message is ignored*/):
+        case .UnsupportedCurrency(_ /* message is ignored*/):
             writeInt(&buf, Int32(52))
-        case .LiquiditySourceUnavailable(_ /* message is ignored*/):
+        case .InsufficientFunds(_ /* message is ignored*/):
             writeInt(&buf, Int32(53))
-        case .LiquidityFeeTooHigh(_ /* message is ignored*/):
+        case .LiquiditySourceUnavailable(_ /* message is ignored*/):
             writeInt(&buf, Int32(54))
-        case .InvalidBlindedPaths(_ /* message is ignored*/):
+        case .LiquidityFeeTooHigh(_ /* message is ignored*/):
             writeInt(&buf, Int32(55))
-        case .AsyncPaymentServicesDisabled(_ /* message is ignored*/):
+        case .InvalidBlindedPaths(_ /* message is ignored*/):
             writeInt(&buf, Int32(56))
+        case .AsyncPaymentServicesDisabled(_ /* message is ignored*/):
+            writeInt(&buf, Int32(57))
 
         
         }
@@ -14103,7 +14270,7 @@ private var initializationResult: InitializationResult = {
     if (uniffi_ldk_node_checksum_method_node_reset_network_graph() != 24091) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_ldk_node_checksum_method_node_sign_message() != 49319) {
+    if (uniffi_ldk_node_checksum_method_node_sign_message() != 51392) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ldk_node_checksum_method_node_splice_in() != 40770) {
