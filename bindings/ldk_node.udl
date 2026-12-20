@@ -304,16 +304,19 @@ interface SpontaneousPayment {
 enum OnchainAddressType {
 	"P2wpkh",
 	"P2mr",
+	"P2mrTripleBagged",
 };
 
 enum P2mrDescriptorPolicy {
 	"Hybrid",
+	"TripleBagged",
 	"DualLeaf",
 	"HashstoneThreeLeaf",
 };
 
 enum P2mrSpendPath {
 	"Hybrid",
+	"TripleBagged",
 	"Shrincs",
 	"Ecc",
 	"P521",
