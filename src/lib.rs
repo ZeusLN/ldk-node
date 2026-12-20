@@ -525,6 +525,7 @@ impl Node {
 		let bcast_node_metrics = Arc::clone(&self.node_metrics);
 		let mut stop_bcast = self.stop_sender.subscribe();
 		let node_alias = self.config.node_alias.clone();
+		let bcast_pq_excess_data = self.pq_node_announcement_excess_data();
 		if may_announce_channel(&self.config).is_ok() {
 			self.runtime.spawn_cancellable_background_task(async move {
 				// We check every 30 secs whether our last broadcast is NODE_ANN_BCAST_INTERVAL away.
@@ -578,7 +579,20 @@ impl Node {
 							};
 
 							if let Some(node_alias) = node_alias.as_ref() {
-								bcast_pm.broadcast_node_announcement([0; 3], node_alias.0, addresses);
+								if bcast_pq_excess_data.is_empty() {
+									bcast_pm.broadcast_node_announcement(
+										[0; 3],
+										node_alias.0,
+										addresses,
+									);
+								} else {
+									bcast_pm.broadcast_node_announcement_with_excess_data(
+										[0; 3],
+										node_alias.0,
+										addresses,
+										bcast_pq_excess_data.clone(),
+									);
+								}
 
 								let unix_time_secs_opt =
 									SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs());
@@ -956,6 +970,21 @@ impl Node {
 		let pk = kp.pubkey();
 		let binding_sig = crate::pq::sign_shrincs_gossip_binding(&node_sk, &pk);
 		crate::pq::encode_shrincs_gossip_node_tlv(&pk, &binding_sig).ok()
+	}
+
+	/// Builds the combined BOLT 1 `excess_data` TLV stream for outgoing `node_announcement`
+	/// broadcasts in strictly ascending TLV type order (`65537` ML-KEM-768, then `65541`
+	/// dedicated gossip SHRINCS key + binding signature). Returns an empty `Vec` when PQ
+	/// P2P/gossip is inactive.
+	pub(crate) fn pq_node_announcement_excess_data(&self) -> Vec<u8> {
+		let mut excess_data = Vec::new();
+		if let Some(mlkem_tlv) = self.pq_node_announcement_tlv() {
+			excess_data.extend_from_slice(&mlkem_tlv);
+		}
+		if let Some(gossip_tlv) = self.pq_gossip_node_tlv() {
+			excess_data.extend_from_slice(&gossip_tlv);
+		}
+		excess_data
 	}
 
 	/// Returns this node's dedicated stateless gossip SHRINCS keypair when PQ P2P/gossip is

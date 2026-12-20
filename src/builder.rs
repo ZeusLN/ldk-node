@@ -2734,6 +2734,7 @@ mod tests {
 			assert!(node.pq_node_announcement_tlv().is_none());
 			assert!(node.pq_gossip_pubkey().is_none());
 			assert!(node.pq_gossip_node_tlv().is_none());
+			assert!(node.pq_node_announcement_excess_data().is_empty());
 		}
 
 		// Signet (SHRINCSnet) accepts PQ P2P/onion and derives a deterministic ML-KEM-768 key.
@@ -2763,6 +2764,18 @@ mod tests {
 			let decoded_gpk =
 				crate::pq::decode_shrincs_gossip_node_tlv(&gtlv, &node.node_id()).unwrap().unwrap();
 			assert_eq!(decoded_gpk.as_slice(), gpk.as_slice());
+
+			// Combined outgoing node_announcement excess_data carries both TLVs in ascending order.
+			let excess = node.pq_node_announcement_excess_data();
+			assert_eq!(excess.len(), tlv.len() + gtlv.len());
+			assert_eq!(decode_mlkem768_node_tlv(&excess).unwrap().unwrap().as_slice(), pk.as_slice());
+			assert_eq!(
+				crate::pq::decode_shrincs_gossip_node_tlv(&excess, &node.node_id())
+					.unwrap()
+					.unwrap()
+					.as_slice(),
+				gpk.as_slice()
+			);
 			(pk, gpk)
 		};
 
