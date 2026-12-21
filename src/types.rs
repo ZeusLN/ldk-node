@@ -507,6 +507,102 @@ impl From<lightning::types::features::ChannelCryptoType> for ChannelCryptoType {
 	}
 }
 
+impl ChannelCryptoType {
+	pub(crate) fn to_ldk(self) -> lightning::types::features::ChannelCryptoType {
+		match self {
+			Self::P2wsh => lightning::types::features::ChannelCryptoType::P2wsh,
+			Self::P2tr => lightning::types::features::ChannelCryptoType::P2tr,
+			Self::P2mrHybrid => lightning::types::features::ChannelCryptoType::P2mrHybrid,
+			Self::P2mrMusig2 => lightning::types::features::ChannelCryptoType::P2mrMusig2,
+			Self::P2mrShrincs => lightning::types::features::ChannelCryptoType::P2mrShrincs,
+			Self::P2mrTripleBagged => {
+				lightning::types::features::ChannelCryptoType::P2mrTripleBagged
+			},
+			Self::P2mrP521Shrincs => lightning::types::features::ChannelCryptoType::P2mrP521Shrincs,
+			Self::P2mrEccP521 => lightning::types::features::ChannelCryptoType::P2mrEccP521,
+			Self::P2mrP521 => lightning::types::features::ChannelCryptoType::P2mrP521,
+			Self::P2mrHashstoneTree => {
+				lightning::types::features::ChannelCryptoType::P2mrHashstoneTree
+			},
+		}
+	}
+}
+
+/// Lifecycle phase of a post-quantum Hashcover/Hashstone P2MR channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PqChannelLifecyclePhase {
+	/// Sent `pq_open_channel`, awaiting `pq_accept_channel`.
+	AwaitingAccept,
+	/// Exchanged keys, awaiting funding transaction and initial commitment signatures.
+	AwaitingFunding,
+	/// Funding signed, awaiting confirmation and `pq_channel_ready`.
+	AwaitingReady,
+	/// Active operational PQ channel.
+	Normal,
+	/// Cooperatively or unilaterally closed.
+	Closed,
+}
+
+impl From<crate::pq::PqChannelPhase> for PqChannelLifecyclePhase {
+	fn from(value: crate::pq::PqChannelPhase) -> Self {
+		match value {
+			crate::pq::PqChannelPhase::AwaitingAccept => Self::AwaitingAccept,
+			crate::pq::PqChannelPhase::AwaitingFunding => Self::AwaitingFunding,
+			crate::pq::PqChannelPhase::AwaitingReady => Self::AwaitingReady,
+			crate::pq::PqChannelPhase::Normal => Self::Normal,
+			crate::pq::PqChannelPhase::Closed => Self::Closed,
+		}
+	}
+}
+
+/// Summary details of a live post-quantum P2MR channel managed by [`crate::Node`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PqChannelSummary {
+	/// Channel identifier.
+	pub channel_id: ChannelId,
+	/// Counterparty node public key.
+	pub counterparty_node_id: PublicKey,
+	/// Negotiated post-quantum channel crypto type.
+	pub channel_crypto_type: ChannelCryptoType,
+	/// Current lifecycle phase.
+	pub phase: PqChannelLifecyclePhase,
+	/// True if this node initiated the channel open.
+	pub is_opener: bool,
+	/// Channel capacity in satoshis.
+	pub funding_satoshis: u64,
+	/// Funding outpoint once generated.
+	pub funding_outpoint: Option<OutPoint>,
+	/// Local balance in millisatoshis.
+	pub local_balance_msat: u64,
+	/// Remote balance in millisatoshis.
+	pub remote_balance_msat: u64,
+	/// Number of in-flight HTLCs.
+	pub active_htlcs: u32,
+	/// Active funding key generation (`0` initially, incremented per PQ splice).
+	pub funding_gen: u32,
+	/// Remaining compact stateful SHRINCS signatures on the active funding key.
+	pub shrincs_funding_remaining: Option<u64>,
+}
+
+impl From<crate::pq::PqChannelDetails> for PqChannelSummary {
+	fn from(value: crate::pq::PqChannelDetails) -> Self {
+		Self {
+			channel_id: value.channel_id,
+			counterparty_node_id: value.counterparty_node_id,
+			channel_crypto_type: value.channel_crypto_type.into(),
+			phase: value.phase.into(),
+			is_opener: value.is_opener,
+			funding_satoshis: value.funding_satoshis,
+			funding_outpoint: value.funding_outpoint,
+			local_balance_msat: value.local_balance_msat,
+			remote_balance_msat: value.remote_balance_msat,
+			active_htlcs: value.active_htlcs.min(u32::MAX as usize) as u32,
+			funding_gen: value.funding_gen,
+			shrincs_funding_remaining: value.shrincs_funding_remaining,
+		}
+	}
+}
+
 impl From<LdkChannelDetails> for ChannelDetails {
 	fn from(value: LdkChannelDetails) -> Self {
 		let channel_crypto_type = value.channel_crypto_type().into();

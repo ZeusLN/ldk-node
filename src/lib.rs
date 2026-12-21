@@ -179,8 +179,8 @@ use types::{
 	Graph, KeysManager, OnionMessenger, PaymentStore, PeerManager, Router, Scorer, Sweeper, Wallet,
 };
 pub use types::{
-	ChannelCryptoType, ChannelDetails, CustomTlvRecord, DynStore, PeerDetails, SyncAndAsyncKVStore,
-	UserChannelId,
+	ChannelCryptoType, ChannelDetails, CustomTlvRecord, DynStore, PeerDetails,
+	PqChannelLifecyclePhase, PqChannelSummary, SyncAndAsyncKVStore, UserChannelId,
 };
 use wallet::SpliceInInputs;
 pub use {
@@ -231,7 +231,6 @@ pub struct Node {
 	pq_p2p_config: PqP2pConfig,
 	pq_transport_keypair: Option<Arc<crate::pq::PqTransportKeypair>>,
 	pq_gossip_keypair: Option<Arc<crate::pq::PqGossipKeypair>>,
-	#[cfg_attr(feature = "uniffi", allow(dead_code))]
 	pq_channel_manager: Option<Arc<crate::pq::LocalPqChannelManager>>,
 }
 
@@ -967,11 +966,10 @@ impl Node {
 	}
 
 	/// Connects to a peer using hybrid secp256k1 + ML-KEM-768 BOLT 8 (`0x01`) transport when
-	/// `mlkem_ek` is known and this node's PQ transport mode is not `ClassicalOnly`.
-	#[cfg(not(feature = "uniffi"))]
+	/// `mlkem_ek` is a validated 1,184-byte ML-KEM-768 encapsulation key and this node's PQ
+	/// transport mode is not `ClassicalOnly`.
 	pub fn connect_pq(
-		&self, node_id: PublicKey, mlkem_ek: [u8; crate::pq::MLKEM768_EK_LEN],
-		address: SocketAddress,
+		&self, node_id: PublicKey, mlkem_ek: Vec<u8>, address: SocketAddress,
 	) -> Result<(), Error> {
 		if !*self.is_running.read().unwrap() {
 			return Err(Error::NotRunning);
@@ -982,8 +980,81 @@ impl Node {
 		) {
 			return self.connect(node_id, address, false);
 		}
-		self.runtime
-			.block_on(self.connection_manager.do_connect_peer_pq(node_id, mlkem_ek, address))
+		let ek: [u8; crate::pq::MLKEM768_EK_LEN] =
+			mlkem_ek.try_into().map_err(|_| Error::InvalidPublicKey)?;
+		crate::pq::validate_mlkem768_ek(&ek).map_err(|_| Error::InvalidPublicKey)?;
+		self.runtime.block_on(self.connection_manager.do_connect_peer_pq(node_id, ek, address))
+	}
+
+	/// Lists all active post-quantum P2MR channels tracked by [`Self::pq_channel_manager`].
+	///
+	/// Always returns an empty list on non-SHRINCSnet/non-Regtest networks.
+	pub fn list_pq_channels(&self) -> Vec<PqChannelSummary> {
+		self.pq_channel_manager
+			.as_ref()
+			.map(|mgr| mgr.list_channels().into_iter().map(Into::into).collect())
+			.unwrap_or_default()
+	}
+
+	/// Initiates a live post-quantum P2MR channel open (`33001`) to an already connected peer.
+	///
+	/// Strictly gated to Signet (SHRINCSnet) and Regtest where `pq_channel_manager` is enabled.
+	pub fn open_pq_channel(
+		&self, node_id: PublicKey, funding_satoshis: u64, push_msat: u64,
+		preferred_type: Option<ChannelCryptoType>,
+	) -> Result<lightning::ln::types::ChannelId, Error> {
+		if !*self.is_running.read().unwrap() {
+			return Err(Error::NotRunning);
+		}
+		let mgr = self.pq_channel_manager.as_ref().ok_or_else(|| Error::ChannelCreationFailed {
+			message: "PQ channels are not enabled on this network".to_string(),
+		})?;
+		let policy_override = preferred_type.map(|ct| match ct {
+			ChannelCryptoType::P2wsh | ChannelCryptoType::P2tr => {
+				crate::pq::ChannelCryptoPolicy::ClassicalOnly
+			},
+			ChannelCryptoType::P2mrHybrid => crate::pq::ChannelCryptoPolicy::PqHybridOnly,
+			ChannelCryptoType::P2mrShrincs => crate::pq::ChannelCryptoPolicy::PqPreferred {
+				allow_pure_shrincs: true,
+				allow_classical_fallback: false,
+			},
+			other => crate::pq::ChannelCryptoPolicy::HashstonePreferred {
+				preferred: other.to_ldk(),
+				allow_fallback_tiers: true,
+				allow_classical_fallback: false,
+			},
+		});
+		let channel_id = {
+			use lightning::sign::EntropySource;
+			lightning::ln::types::ChannelId(self.keys_manager.get_secure_random_bytes())
+		};
+		mgr.initiate_channel(node_id, channel_id, funding_satoshis, push_msat, policy_override)
+			.map_err(|e| Error::ChannelCreationFailed {
+				message: format!("PQ channel open failed: {:?}", e),
+			})?;
+		self.peer_manager.process_events();
+		Ok(channel_id)
+	}
+
+	/// Initiates cooperative closure of a live post-quantum P2MR channel (`33029`), optionally
+	/// spending through the SHRINCS quantum-emergency fallback leaf on `HashstoneTree` channels.
+	pub fn close_pq_channel(
+		&self, channel_id: &lightning::ln::types::ChannelId,
+		destination_address: &bitcoin::Address, fee_satoshis: u64, use_emergency_shrincs: bool,
+	) -> Result<(), Error> {
+		if !*self.is_running.read().unwrap() {
+			return Err(Error::NotRunning);
+		}
+		let mgr = self.pq_channel_manager.as_ref().ok_or(Error::ChannelClosingFailed)?;
+		mgr.close_channel(
+			*channel_id,
+			destination_address.script_pubkey(),
+			fee_satoshis,
+			use_emergency_shrincs,
+		)
+		.map_err(|_| Error::ChannelClosingFailed)?;
+		self.peer_manager.process_events();
+		Ok(())
 	}
 
 	/// Returns this node's dedicated 48-byte gossip SHRINCS public key when post-quantum

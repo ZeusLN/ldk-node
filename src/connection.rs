@@ -153,7 +153,6 @@ where
 		}
 	}
 
-	#[cfg(not(feature = "uniffi"))]
 	pub(crate) async fn do_connect_peer_pq(
 		&self, node_id: PublicKey, mlkem_ek: [u8; crate::pq::MLKEM768_EK_LEN], addr: SocketAddress,
 	) -> Result<(), Error> {
@@ -178,7 +177,6 @@ where
 		res
 	}
 
-	#[cfg(not(feature = "uniffi"))]
 	async fn do_connect_peer_pq_internal(
 		&self, node_id: PublicKey, mlkem_ek: [u8; crate::pq::MLKEM768_EK_LEN], addr: SocketAddress,
 	) -> Result<(), Error> {
