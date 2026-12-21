@@ -134,6 +134,12 @@ pub enum P2mrDescriptorPolicy {
 	/// Every spend requires ALL THREE signatures: secp256k1 BIP 340 Schnorr, P-521 (`secp521r1`),
 	/// and SHRINCS post-quantum, with no alternative spend leaf in the Merkle tree.
 	TripleBagged,
+	/// Two-leaf Hashstone double-protection policy:
+	/// `mr({multi_mr(2, <ecc>, p521(<p521>)), pk_mr(shrincs(<pk>))})`.
+	///
+	/// Normal ("Cheapest") spends require both secp256k1 and P-521 without consuming stateful
+	/// SHRINCS signatures; quantum-safe spends use the independent SHRINCS leaf.
+	DoubleProtection,
 }
 
 /// The spend path used when spending from a Pay-to-Merkle-Root (P2MR) wallet.
@@ -788,6 +794,18 @@ pub enum OnchainAddressType {
 	///
 	/// [`Builder::set_p2mr_wallet`]: crate::Builder::set_p2mr_wallet
 	P2mrTripleBagged,
+	/// Post-quantum SegWit v2 Pay-to-Merkle-Root double protection
+	/// (BIP 360 `(secp256k1 + P-521) OR SHRINCS`, `bc1z` / `tb1z` / `bcrt1z`).
+	/// Requires [`Builder::set_p2mr_wallet`] to be configured.
+	///
+	/// [`Builder::set_p2mr_wallet`]: crate::Builder::set_p2mr_wallet
+	P2mrDoubleProtection,
+	/// Post-quantum SegWit v2 Pay-to-Merkle-Root lowest fee
+	/// (BIP 360 `secp256k1 OR SHRINCS`, `bc1z` / `tb1z` / `bcrt1z`).
+	/// Requires [`Builder::set_p2mr_wallet`] to be configured.
+	///
+	/// [`Builder::set_p2mr_wallet`]: crate::Builder::set_p2mr_wallet
+	P2mrLowestFee,
 }
 
 #[cfg(test)]

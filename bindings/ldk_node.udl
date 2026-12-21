@@ -305,6 +305,8 @@ enum OnchainAddressType {
 	"P2wpkh",
 	"P2mr",
 	"P2mrTripleBagged",
+	"P2mrDoubleProtection",
+	"P2mrLowestFee",
 };
 
 enum P2mrDescriptorPolicy {
@@ -312,6 +314,7 @@ enum P2mrDescriptorPolicy {
 	"DualLeaf",
 	"HashstoneThreeLeaf",
 	"TripleBagged",
+	"DoubleProtection",
 };
 
 enum P2mrSpendPath {
