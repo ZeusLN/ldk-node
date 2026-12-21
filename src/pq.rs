@@ -27,11 +27,14 @@ use lightning::sign::pq::{PqChannelPublicKeys, ShrincsCounterStore};
 pub use lightning::ln::chan_utils_p2mr::{PqChannelMode, PQ_MAX_ACCEPTED_HTLCS};
 pub use lightning::ln::pq_channel::{
 	build_pq_splice_transaction, CounterpartyCloseOutcome, HolderForceCloseBundle,
-	PqAcceptChannelMsg, PqChannelError, PqChannelPhase, PqChannelReadyMsg, PqChannelState,
-	PqClosingSignedMsg, PqCommitmentSignedMsg, PqFundingCreatedMsg, PqFundingSignedMsg,
-	PqOpenChannelMsg, PqRevokeAndAckMsg, PqSpliceAckMsg, PqSpliceInitMsg, PqSpliceLockedMsg,
-	PqWireMessage, DEFAULT_SHRINCS_ROTATION_THRESHOLD, PQ_MSG_SPLICE_ACK, PQ_MSG_SPLICE_INIT,
-	PQ_MSG_SPLICE_LOCKED,
+	PqAcceptChannelMsg, PqChannelDetails, PqChannelError, PqChannelEvent, PqChannelManager,
+	PqChannelManagerConfig, PqChannelPhase, PqChannelReadyMsg, PqChannelSignerFactory,
+	PqChannelState, PqClosingSignedMsg, PqCommitmentSignedMsg, PqFundingCreatedMsg,
+	PqFundingSignedMsg, PqOpenChannelMsg, PqRevokeAndAckMsg, PqShutdownMsg, PqSpliceAckMsg,
+	PqSpliceInitMsg, PqSpliceLockedMsg, PqUpdateAddHtlcMsg, PqUpdateFailHtlcMsg,
+	PqUpdateFulfillHtlcMsg, PqWireMessage, DEFAULT_SHRINCS_ROTATION_THRESHOLD, PQ_MSG_SHUTDOWN,
+	PQ_MSG_SPLICE_ACK, PQ_MSG_SPLICE_INIT, PQ_MSG_SPLICE_LOCKED, PQ_MSG_UPDATE_ADD_HTLC,
+	PQ_MSG_UPDATE_FAIL_HTLC, PQ_MSG_UPDATE_FULFILL_HTLC,
 };
 pub use lightning::ln::pq_gossip::{
 	channel_update_gossip_digest, decode_channel_update_shrincs_tlv,
@@ -227,6 +230,66 @@ pub fn open_local_shrincs_counter_store(
 	let state_dir = storage_dir_path.join("shrincs_state");
 	FileShrincsCounterStore::open(&state_dir).map(Arc::new)
 }
+
+const PQ_CHANNEL_SIGNER_DOMAIN: &[u8] = b"ldk-node/pq-channel/signer-v1";
+
+/// Local [`PqChannelSignerFactory`] backed by `InMemoryPqChannelSigner` and
+/// [`FileShrincsCounterStore`] (stored locally at `<storage_dir_path>/shrincs_state`).
+pub struct LocalPqChannelSignerFactory {
+	seed_bytes: [u8; 64],
+	network: Network,
+	counter_store: Arc<FileShrincsCounterStore>,
+}
+
+impl LocalPqChannelSignerFactory {
+	/// Constructs a signer factory from the node entropy seed, network, and local SHRINCS counter
+	/// store.
+	pub fn new(
+		seed_bytes: [u8; 64], network: Network, counter_store: Arc<FileShrincsCounterStore>,
+	) -> Self {
+		Self { seed_bytes, network, counter_store }
+	}
+}
+
+impl PqChannelSignerFactory for LocalPqChannelSignerFactory {
+	type Signer = InMemoryPqChannelSigner;
+
+	fn create_signer(
+		&self, _counterparty_node_id: bitcoin::secp256k1::PublicKey,
+		channel_id: lightning::ln::types::ChannelId, mode: PqChannelMode,
+	) -> Result<Self::Signer, PqChannelError> {
+		let network_tag: &[u8] = match self.network {
+			Network::Bitcoin => b"bitcoin",
+			Network::Testnet => b"testnet",
+			Network::Testnet4 => b"testnet4",
+			Network::Signet => b"signet",
+			Network::Regtest => b"regtest",
+		};
+		let mut engine = Sha256::engine();
+		engine.input(PQ_CHANNEL_SIGNER_DOMAIN);
+		engine.input(&[0x00]);
+		engine.input(network_tag);
+		engine.input(&[0x00]);
+		engine.input(&self.seed_bytes);
+		engine.input(&channel_id.0);
+		let channel_seed = Sha256::from_engine(engine).to_byte_array();
+		let signer = InMemoryPqChannelSigner::new_with_depth(
+			channel_seed,
+			mode,
+			DEFAULT_SHRINCS_TREE_DEPTH,
+			0,
+			Arc::clone(&self.counter_store) as Arc<dyn ShrincsCounterStore>,
+		)
+		.map_err(|_| PqChannelError::SignerError)?;
+		self.counter_store
+			.register_fresh_channel_keys(signer.pubkeys())
+			.map_err(|_| PqChannelError::SignerError)?;
+		Ok(signer)
+	}
+}
+
+/// Concrete [`PqChannelManager`] type used by `ldk-node` on Signet (SHRINCSnet) and Regtest.
+pub type LocalPqChannelManager = PqChannelManager<LocalPqChannelSignerFactory>;
 
 #[cfg(test)]
 mod tests {

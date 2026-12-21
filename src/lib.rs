@@ -231,6 +231,8 @@ pub struct Node {
 	pq_p2p_config: PqP2pConfig,
 	pq_transport_keypair: Option<Arc<crate::pq::PqTransportKeypair>>,
 	pq_gossip_keypair: Option<Arc<crate::pq::PqGossipKeypair>>,
+	#[cfg_attr(feature = "uniffi", allow(dead_code))]
+	pq_channel_manager: Option<Arc<crate::pq::LocalPqChannelManager>>,
 }
 
 impl Node {
@@ -949,6 +951,37 @@ impl Node {
 	#[cfg(not(feature = "uniffi"))]
 	pub fn pq_transport_keypair(&self) -> Option<Arc<crate::pq::PqTransportKeypair>> {
 		self.pq_transport_keypair.clone()
+	}
+
+	/// Returns `Some(true)` if the connected peer negotiated hybrid PQNoise (`0x01`) transport,
+	/// `Some(false)` if it negotiated classical BOLT 8 (`0x00`), or `None` if not connected.
+	pub fn peer_uses_pq_transport(&self, node_id: PublicKey) -> Option<bool> {
+		self.peer_manager.peer_uses_pq_transport(&node_id)
+	}
+
+	/// Returns this node's live [`crate::pq::LocalPqChannelManager`] on Signet (SHRINCSnet) and
+	/// Regtest when PQ channels or PQ P2P are enabled.
+	#[cfg(not(feature = "uniffi"))]
+	pub fn pq_channel_manager(&self) -> Option<Arc<crate::pq::LocalPqChannelManager>> {
+		self.pq_channel_manager.clone()
+	}
+
+	/// Connects to a peer using hybrid secp256k1 + ML-KEM-768 BOLT 8 (`0x01`) transport when
+	/// `mlkem_ek` is known and this node's PQ transport mode is not `ClassicalOnly`.
+	#[cfg(not(feature = "uniffi"))]
+	pub fn connect_pq(
+		&self, node_id: PublicKey, mlkem_ek: [u8; crate::pq::MLKEM768_EK_LEN],
+		address: SocketAddress,
+	) -> Result<(), Error> {
+		if !*self.is_running.read().unwrap() {
+			return Err(Error::NotRunning);
+		}
+		if matches!(self.pq_p2p_config.transport_mode, crate::config::PqTransportMode::ClassicalOnly)
+		{
+			return self.connect(node_id, address, false);
+		}
+		self.runtime
+			.block_on(self.connection_manager.do_connect_peer_pq(node_id, mlkem_ek, address))
 	}
 
 	/// Returns this node's dedicated 48-byte gossip SHRINCS public key when post-quantum

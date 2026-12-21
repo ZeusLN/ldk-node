@@ -2139,6 +2139,18 @@ fn build_with_store_internal(
 
 	let mut user_config = default_user_config(&config);
 
+	let pq_channels_active = matches!(config.network, Network::Signet | Network::Regtest)
+		&& (p2mr_wallet_config.is_some() || effective_pq_p2p_config.is_pq_enabled());
+	if pq_channels_active {
+		user_config.channel_handshake_config.pq_channel_policy = Some(
+			crate::pq::ChannelCryptoPolicy::HashstonePreferred {
+				preferred: lightning_types::features::ChannelCryptoType::P2mrHashstoneTree,
+				allow_fallback_tiers: true,
+				allow_classical_fallback: false,
+			},
+		);
+	}
+
 	if liquidity_source_config.and_then(|lsc| lsc.lsps2_service.as_ref()).is_some() {
 		// If we act as an LSPS2 service, we need to be able to intercept HTLCs and forward the
 		// information to the service handler.
@@ -2332,6 +2344,24 @@ fn build_with_store_internal(
 		},
 	};
 
+	let pq_channel_manager = if pq_channels_active {
+		let shrincs_store = crate::pq::open_local_shrincs_counter_store(std::path::Path::new(
+			&config.storage_dir_path,
+		))
+		.map_err(|e| {
+			log_error!(logger, "Failed to open local SHRINCS counter store: {}", e);
+			BuildError::WalletSetupFailed
+		})?;
+		let factory =
+			crate::pq::LocalPqChannelSignerFactory::new(seed_bytes, config.network, shrincs_store);
+		Some(Arc::new(crate::pq::PqChannelManager::new(
+			crate::pq::PqChannelManagerConfig::default(),
+			factory,
+		)))
+	} else {
+		None
+	};
+
 	let (liquidity_source, custom_message_handler) =
 		if let Some(lsc) = liquidity_source_config.as_ref() {
 			let mut liquidity_source_builder = LiquiditySourceBuilder::new(
@@ -2386,10 +2416,11 @@ fn build_with_store_internal(
 			let custom_message_handler = Arc::new(NodeCustomMessageHandler::new_liquidity(
 				Arc::clone(&liquidity_source),
 				Arc::clone(&logger),
+				pq_channel_manager.clone(),
 			));
 			(Some(liquidity_source), custom_message_handler)
 		} else {
-			(None, Arc::new(NodeCustomMessageHandler::new_ignoring()))
+			(None, Arc::new(NodeCustomMessageHandler::new_ignoring(pq_channel_manager.clone())))
 		};
 
 	let msg_handler = match gossip_source.as_gossip_sync() {
@@ -2429,6 +2460,10 @@ fn build_with_store_internal(
 		Arc::clone(&logger),
 		Arc::clone(&keys_manager),
 	));
+
+	if let Some(ref kp) = pq_transport_keypair {
+		peer_manager.set_pq_transport_keypair(Some((**kp).clone()));
+	}
 
 	liquidity_source.as_ref().map(|l| l.set_peer_manager(Arc::clone(&peer_manager)));
 
@@ -2535,6 +2570,7 @@ fn build_with_store_internal(
 		pq_p2p_config: effective_pq_p2p_config,
 		pq_transport_keypair,
 		pq_gossip_keypair,
+		pq_channel_manager,
 	})
 }
 
@@ -3151,6 +3187,8 @@ mod tests {
 			assert!(node.pq_gossip_pubkey().is_none());
 			assert!(node.pq_gossip_node_tlv().is_none());
 			assert!(node.pq_node_announcement_excess_data().is_empty());
+			assert!(node.peer_manager.pq_transport_encapsulation_key().is_none());
+			assert!(node.pq_channel_manager.is_none());
 		}
 
 		// Signet (SHRINCSnet) accepts PQ P2P/onion and derives a deterministic ML-KEM-768 key.
@@ -3168,6 +3206,11 @@ mod tests {
 			assert_eq!(node.pq_p2p_config(), pq_cfg);
 			let pk = node.pq_mlkem_pubkey().expect("expected ML-KEM-768 pubkey on Signet");
 			assert_eq!(pk.len(), MLKEM768_EK_LEN);
+			assert_eq!(
+				node.peer_manager.pq_transport_encapsulation_key().as_ref().map(|k| k.as_slice()),
+				Some(pk.as_slice())
+			);
+			assert!(node.pq_channel_manager.is_some());
 			let tlv =
 				node.pq_node_announcement_tlv().expect("expected ML-KEM-768 node_announcement TLV");
 			let decoded = decode_mlkem768_node_tlv(&tlv).unwrap().unwrap();
