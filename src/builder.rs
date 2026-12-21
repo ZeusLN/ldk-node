@@ -231,6 +231,12 @@ impl fmt::Display for BuildError {
 
 impl std::error::Error for BuildError {}
 
+#[derive(Debug)]
+struct P2mrWalletSetup {
+	config: P2mrWalletConfig,
+	detect_policy: bool,
+}
+
 /// A builder for an [`Node`] instance, allowing to set some configuration and module choices from
 /// the getgo.
 ///
@@ -248,7 +254,7 @@ pub struct NodeBuilder {
 	async_payments_role: Option<AsyncPaymentsRole>,
 	runtime_handle: Option<tokio::runtime::Handle>,
 	pathfinding_scores_sync_config: Option<PathfindingScoresSyncConfig>,
-	p2mr_wallet_config: Option<P2mrWalletConfig>,
+	p2mr_wallet_config: Option<P2mrWalletSetup>,
 }
 
 impl NodeBuilder {
@@ -298,7 +304,17 @@ impl NodeBuilder {
 	/// mnemonic on a new device, leave [`P2mrWalletConfig::register_fresh_shrincs_state`] as
 	/// `false` so the signer safely falls back to stateless SHRINCS signatures.
 	pub fn set_p2mr_wallet(&mut self, config: P2mrWalletConfig) -> &mut Self {
-		self.p2mr_wallet_config = Some(config);
+		self.p2mr_wallet_config = Some(P2mrWalletSetup { config, detect_policy: false });
+		self
+	}
+
+	/// Reuses the stored P2MR descriptor policy when upgrading an existing wallet.
+	///
+	/// On empty storage, uses the configured policy (Hybrid by default). A seed-only restore
+	/// requires the original policy and tree depth. Leave `register_fresh_shrincs_state` false
+	/// when restoring. Use [`Self::set_p2mr_wallet`] to enforce a particular policy.
+	pub fn set_p2mr_wallet_with_auto_policy(&mut self, config: P2mrWalletConfig) -> &mut Self {
+		self.p2mr_wallet_config = Some(P2mrWalletSetup { config, detect_policy: true });
 		self
 	}
 
@@ -1009,6 +1025,12 @@ impl ArcedNodeBuilder {
 		self.inner.write().unwrap().set_p2mr_wallet(config);
 	}
 
+	/// Reuses the stored P2MR policy, using the configured policy on empty storage.
+	/// For seed-only recovery, supply the original policy and tree depth.
+	pub fn set_p2mr_wallet_with_auto_policy(&self, config: P2mrWalletConfig) {
+		self.inner.write().unwrap().set_p2mr_wallet_with_auto_policy(config);
+	}
+
 	/// Sets the Bitcoin network used.
 	pub fn set_network(&self, network: Network) {
 		self.inner.write().unwrap().set_network(network);
@@ -1207,9 +1229,8 @@ fn build_with_store_internal(
 	gossip_source_config: Option<&GossipSourceConfig>,
 	liquidity_source_config: Option<&LiquiditySourceConfig>,
 	pathfinding_scores_sync_config: Option<&PathfindingScoresSyncConfig>,
-	async_payments_role: Option<AsyncPaymentsRole>,
-	p2mr_wallet_config: Option<&P2mrWalletConfig>, seed_bytes: [u8; 64], runtime: Arc<Runtime>,
-	logger: Arc<Logger>, kv_store: Arc<DynStore>,
+	async_payments_role: Option<AsyncPaymentsRole>, p2mr_wallet_config: Option<&P2mrWalletSetup>,
+	seed_bytes: [u8; 64], runtime: Arc<Runtime>, logger: Arc<Logger>, kv_store: Arc<DynStore>,
 ) -> Result<Node, BuildError> {
 	optionally_install_rustls_cryptoprovider();
 
@@ -1414,7 +1435,8 @@ fn build_with_store_internal(
 	// Optionally attach a secondary BIP 360 P2MR + SHRINCS sub-wallet persisted under its own
 	// secondary KVStore namespace ("p2mr") so the node can generate and spend both P2WPKH and
 	// P2MR addresses side by side.
-	if let Some(p2mr_cfg) = p2mr_wallet_config {
+	if let Some(setup) = p2mr_wallet_config {
+		let p2mr_cfg = &setup.config;
 		if p2mr_cfg.shrincs_tree_depth == 0 || p2mr_cfg.shrincs_tree_depth > MAX_SHRINCS_TREE_DEPTH
 		{
 			log_error!(
@@ -1482,28 +1504,29 @@ fn build_with_store_internal(
 			return Err(BuildError::WalletSetupFailed);
 		}
 		let legacy = bdk_wallet::p2mr::wallet_descriptors(&account, &shrincs_pk);
-		let use_dual_leaf = match p2mr_cfg.descriptor_policy {
-			P2mrDescriptorPolicy::Hybrid => false,
-			P2mrDescriptorPolicy::DualLeaf => true,
-			P2mrDescriptorPolicy::Auto => match stored.descriptor {
-				Some(desc) => {
-					desc == legacy.0.parse().map_err(|_| BuildError::WalletSetupFailed)?
-				},
-				None => false,
+		let descriptor_policy = match stored.descriptor {
+			Some(desc) if setup.detect_policy => {
+				if desc == legacy.0.parse().map_err(|_| BuildError::WalletSetupFailed)? {
+					P2mrDescriptorPolicy::DualLeaf
+				} else {
+					P2mrDescriptorPolicy::Hybrid
+				}
 			},
+			_ => p2mr_cfg.descriptor_policy,
 		};
-		let (receive_desc, change_desc, initial_spend_path) = if use_dual_leaf {
-			let path = match p2mr_cfg.default_spend_path {
-				P2mrSpendPath::Hybrid => P2mrSpendPath::Shrincs,
-				other => other,
-			};
-			(legacy.0, legacy.1, path)
-		} else {
-			(
+		let (receive_desc, change_desc) = match descriptor_policy {
+			P2mrDescriptorPolicy::Hybrid => (
 				format!("mr(multi_mr(2,{}/0/*,shrincs({})))", account, shrincs_pk),
 				format!("mr(multi_mr(2,{}/1/*,shrincs({})))", account, shrincs_pk),
-				P2mrSpendPath::Hybrid,
-			)
+			),
+			P2mrDescriptorPolicy::DualLeaf => legacy,
+		};
+		let initial_spend_path = match descriptor_policy {
+			P2mrDescriptorPolicy::Hybrid => P2mrSpendPath::Hybrid,
+			P2mrDescriptorPolicy::DualLeaf => match p2mr_cfg.default_spend_path {
+				P2mrSpendPath::Hybrid => P2mrSpendPath::Shrincs,
+				other => other,
+			},
 		};
 		let (p2mr_bdk_wallet, p2mr_wallet_was_created) = load_or_create_bdk_wallet(
 			receive_desc,
@@ -1561,6 +1584,7 @@ fn build_with_store_internal(
 		let p2mr_signer = crate::wallet::WalletSigner::P2mr {
 			master_xprv: xprv,
 			shrincs_signer,
+			descriptor_policy,
 			spend_path: initial_spend_path,
 		};
 		let p2mr_wallet = Wallet::new(
@@ -2417,26 +2441,27 @@ mod tests {
 			builder.set_log_facade_logger();
 			builder.set_network(bitcoin::Network::Signet);
 			builder.set_storage_dir_path(dir.path().to_string_lossy().into_owned());
-			builder.set_p2mr_wallet(P2mrWalletConfig {
-				descriptor_policy: policy,
-				shrincs_tree_depth: 4,
-				..Default::default()
-			});
+			let mut config = P2mrWalletConfig { shrincs_tree_depth: 4, ..Default::default() };
+			if let Some(policy) = policy {
+				config.descriptor_policy = policy;
+				builder.set_p2mr_wallet(config);
+			} else {
+				builder.set_p2mr_wallet_with_auto_policy(config);
+			}
 			builder.build_with_store(test_node_entropy([77; 64]), store)
 		};
 
-		let legacy = P2mrDescriptorPolicy::DualLeaf;
-		let default = P2mrWalletConfig::default().descriptor_policy;
+		let legacy = Some(P2mrDescriptorPolicy::DualLeaf);
 		let original = build(Arc::clone(&store), legacy).unwrap();
 		let first = original.onchain_payment().new_address().unwrap();
 		drop(original);
 
 		// An explicit policy mismatch must leave the original wallet intact.
 		assert!(matches!(
-			build(Arc::clone(&store), P2mrDescriptorPolicy::Hybrid),
+			build(Arc::clone(&store), Some(P2mrDescriptorPolicy::Hybrid)),
 			Err(BuildError::WalletSetupFailed)
 		));
-		let reopened = build(Arc::clone(&store), default).unwrap();
+		let reopened = build(Arc::clone(&store), None).unwrap();
 		assert_eq!(reopened.onchain_payment().p2mr_spend_path(), Some(P2mrSpendPath::Shrincs));
 		let second = reopened.onchain_payment().new_address().unwrap();
 		assert_ne!(first, second);
@@ -2451,7 +2476,11 @@ mod tests {
 			false,
 		)
 		.unwrap();
-		assert!(matches!(build(store, default), Err(BuildError::WalletSetupFailed)));
+		assert!(matches!(build(store, None), Err(BuildError::WalletSetupFailed)));
+
+		let fresh = build(Arc::new(InMemoryStore::new()), None).unwrap();
+		assert_eq!(fresh.onchain_payment().p2mr_spend_path(), Some(P2mrSpendPath::Hybrid));
+		drop(fresh);
 
 		// A seed-only restore needs the original policy and tree depth.
 		let restored = build(Arc::new(InMemoryStore::new()), legacy).unwrap();

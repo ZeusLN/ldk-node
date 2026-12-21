@@ -110,6 +110,7 @@ interface Builder {
 	void set_custom_logger(LogWriter log_writer);
 	void set_network(Network network);
 	void set_p2mr_wallet(P2mrWalletConfig config);
+	void set_p2mr_wallet_with_auto_policy(P2mrWalletConfig config);
 	[Throws=BuildError]
 	void set_listening_addresses(sequence<SocketAddress> listening_addresses);
 	[Throws=BuildError]
@@ -302,7 +303,6 @@ enum OnchainAddressType {
 enum P2mrDescriptorPolicy {
 	"Hybrid",
 	"DualLeaf",
-	"Auto",
 };
 
 enum P2mrSpendPath {

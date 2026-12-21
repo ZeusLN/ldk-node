@@ -57,7 +57,9 @@ use persist::KVStoreWalletPersister;
 use rand::RngCore;
 use reserved::{PendingFunding, ReservedOutpoints};
 
-use crate::config::{Config, OnchainAddressType, P2mrSpendPath, ShrincsKeyState};
+use crate::config::{
+	Config, OnchainAddressType, P2mrDescriptorPolicy, P2mrSpendPath, ShrincsKeyState,
+};
 use crate::fee_estimator::{
 	ConfirmationTarget, FeeEstimator, OnchainFeeEstimator, DUST_LIMIT_SATS, P2WPKH_INPUT_WEIGHT,
 	P2WPKH_OUTPUT_WEIGHT,
@@ -167,6 +169,7 @@ pub(crate) enum WalletSigner {
 	P2mr {
 		master_xprv: Xpriv,
 		shrincs_signer: ShrincsSigner<ShrincsStateStore>,
+		descriptor_policy: P2mrDescriptorPolicy,
 		spend_path: P2mrSpendPath,
 	},
 }
@@ -312,15 +315,23 @@ impl Wallet {
 		}
 		match &mut *self.signer.lock().unwrap() {
 			WalletSigner::Bip84(_) => Err(Error::WalletOperationFailed),
-			WalletSigner::P2mr { spend_path, .. } => {
-				// Only dual-leaf wallets can switch between ECC and SHRINCS.
-				if (*spend_path == P2mrSpendPath::Hybrid)
-					!= (new_spend_path == P2mrSpendPath::Hybrid)
-				{
-					return Err(Error::WalletOperationFailed);
-				}
-				*spend_path = new_spend_path;
-				Ok(())
+			WalletSigner::P2mr { descriptor_policy, spend_path, .. } => match descriptor_policy {
+				P2mrDescriptorPolicy::Hybrid => {
+					if new_spend_path == P2mrSpendPath::Hybrid {
+						*spend_path = P2mrSpendPath::Hybrid;
+						Ok(())
+					} else {
+						Err(Error::WalletOperationFailed)
+					}
+				},
+				P2mrDescriptorPolicy::DualLeaf => {
+					if new_spend_path == P2mrSpendPath::Hybrid {
+						Err(Error::WalletOperationFailed)
+					} else {
+						*spend_path = new_spend_path;
+						Ok(())
+					}
+				},
 			},
 		}
 	}
@@ -2975,7 +2986,7 @@ mod tests {
 			bdk_wallet::shrincs::scheme::keygen(&shrincs_seed, structure).unwrap();
 
 		let (ext_desc, int_desc) = match policy {
-			P2mrDescriptorPolicy::Auto | P2mrDescriptorPolicy::Hybrid => (
+			P2mrDescriptorPolicy::Hybrid => (
 				format!("mr(multi_mr(2,{}/0/*,shrincs({})))", account, shrincs_pk),
 				format!("mr(multi_mr(2,{}/1/*,shrincs({})))", account, shrincs_pk),
 			),
@@ -2998,6 +3009,7 @@ mod tests {
 		let signer = super::WalletSigner::P2mr {
 			master_xprv,
 			shrincs_signer,
+			descriptor_policy: policy,
 			spend_path: default_spend_path,
 		};
 
