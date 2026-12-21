@@ -2573,6 +2573,17 @@ where
 	match wallet_opt {
 		Some(wallet) => Ok((wallet, false)),
 		None => {
+			if wallet_persister.has_any_persisted_keys().map_err(|e| {
+				log_error!(logger, "Failed to list persisted wallet metadata: {}", e);
+				BuildError::ReadFailed
+			})? {
+				log_error!(
+					logger,
+					"Refusing to create a new wallet over incomplete persisted metadata"
+				);
+				return Err(BuildError::WalletSetupFailed);
+			}
+
 			let mut wallet = BdkWallet::create(descriptor, change_descriptor)
 				.network(network)
 				.create_wallet(wallet_persister)
@@ -3256,5 +3267,75 @@ mod tests {
 		assert_eq!(node.onchain_payment().p2mr_spend_path(), Some(P2mrSpendPath::Shrincs));
 		node.onchain_payment().set_p2mr_spend_path(P2mrSpendPath::Ecc).unwrap();
 		assert_eq!(node.onchain_payment().p2mr_spend_path(), Some(P2mrSpendPath::Ecc));
+	}
+
+	#[test]
+	fn rejects_incomplete_persisted_wallet_metadata() {
+		use crate::config::{P2mrDescriptorPolicy, P2mrSpendPath, P2mrWalletConfig};
+		use bitcoin::Network;
+
+		let seed = [89u8; 64];
+
+		// 1. Primary BIP 84 wallet: removing change_descriptor leaves partial metadata and must
+		// fail rather than silently overwriting the wallet.
+		{
+			let dir = TestTempDir::new("partial-bip84");
+			let store: Arc<DynStore> = Arc::new(InMemoryStore::new());
+			let build = |store| {
+				let mut builder = NodeBuilder::new();
+				builder.set_log_facade_logger();
+				builder.set_network(Network::Signet);
+				builder.set_storage_dir_path(dir.path().to_string_lossy().into_owned());
+				builder.build_with_store(test_node_entropy(seed), store)
+			};
+
+			let original = build(Arc::clone(&store)).unwrap();
+			drop(original);
+
+			KVStoreSync::remove(
+				&*store,
+				crate::io::BDK_WALLET_CHANGE_DESCRIPTOR_PRIMARY_NAMESPACE,
+				crate::io::BDK_WALLET_CHANGE_DESCRIPTOR_SECONDARY_NAMESPACE,
+				crate::io::BDK_WALLET_CHANGE_DESCRIPTOR_KEY,
+				false,
+			)
+			.unwrap();
+
+			assert!(matches!(build(store), Err(BuildError::WalletSetupFailed)));
+		}
+
+		// 2. Multi-subwallet P2MR tiers: partial metadata in any P2MR sub-wallet namespace must
+		// also be rejected rather than recreating that sub-wallet.
+		{
+			let dir = TestTempDir::new("partial-p2mr");
+			let store: Arc<DynStore> = Arc::new(InMemoryStore::new());
+			let build = |store| {
+				let mut builder = NodeBuilder::new();
+				builder.set_log_facade_logger();
+				builder.set_network(Network::Signet);
+				builder.set_storage_dir_path(dir.path().to_string_lossy().into_owned());
+				builder.set_p2mr_wallet(P2mrWalletConfig {
+					descriptor_policy: P2mrDescriptorPolicy::DoubleProtection,
+					default_spend_path: P2mrSpendPath::Ecc,
+					shrincs_tree_depth: 4,
+					register_fresh_shrincs_state: true,
+				});
+				builder.build_with_store(test_node_entropy(seed), store)
+			};
+
+			let original = build(Arc::clone(&store)).unwrap();
+			drop(original);
+
+			KVStoreSync::remove(
+				&*store,
+				crate::io::BDK_WALLET_CHANGE_DESCRIPTOR_PRIMARY_NAMESPACE,
+				crate::io::BDK_WALLET_P2MR_DOUBLE_SECONDARY_NAMESPACE,
+				crate::io::BDK_WALLET_CHANGE_DESCRIPTOR_KEY,
+				false,
+			)
+			.unwrap();
+
+			assert!(matches!(build(store), Err(BuildError::WalletSetupFailed)));
+		}
 	}
 }
