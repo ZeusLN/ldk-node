@@ -976,8 +976,10 @@ impl Node {
 		if !*self.is_running.read().unwrap() {
 			return Err(Error::NotRunning);
 		}
-		if matches!(self.pq_p2p_config.transport_mode, crate::config::PqTransportMode::ClassicalOnly)
-		{
+		if matches!(
+			self.pq_p2p_config.transport_mode,
+			crate::config::PqTransportMode::ClassicalOnly
+		) {
 			return self.connect(node_id, address, false);
 		}
 		self.runtime

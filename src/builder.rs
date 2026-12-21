@@ -2142,13 +2142,12 @@ fn build_with_store_internal(
 	let pq_channels_active = matches!(config.network, Network::Signet | Network::Regtest)
 		&& (p2mr_wallet_config.is_some() || effective_pq_p2p_config.is_pq_enabled());
 	if pq_channels_active {
-		user_config.channel_handshake_config.pq_channel_policy = Some(
-			crate::pq::ChannelCryptoPolicy::HashstonePreferred {
+		user_config.channel_handshake_config.pq_channel_policy =
+			Some(crate::pq::ChannelCryptoPolicy::HashstonePreferred {
 				preferred: lightning_types::features::ChannelCryptoType::P2mrHashstoneTree,
 				allow_fallback_tiers: true,
 				allow_classical_fallback: false,
-			},
-		);
+			});
 	}
 
 	if liquidity_source_config.and_then(|lsc| lsc.lsps2_service.as_ref()).is_some() {
