@@ -302,6 +302,7 @@ enum OnchainAddressType {
 enum P2mrDescriptorPolicy {
 	"Hybrid",
 	"DualLeaf",
+	"Auto",
 };
 
 enum P2mrSpendPath {

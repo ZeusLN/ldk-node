@@ -120,6 +120,9 @@ pub enum P2mrDescriptorPolicy {
 	/// Either the classical secp256k1 leaf or the SHRINCS post-quantum leaf can spend
 	/// independently.
 	DualLeaf,
+	/// Reuse the persisted descriptor policy, or create a Hybrid wallet on empty storage.
+	/// For seed-only recovery, explicitly select the original policy and tree depth.
+	Auto,
 }
 
 /// The spend path used when spending from a Pay-to-Merkle-Root (P2MR) wallet.
@@ -148,7 +151,9 @@ pub enum P2mrSpendPath {
 pub struct P2mrWalletConfig {
 	/// The descriptor policy for the P2MR sub-wallet.
 	///
-	/// Defaults to [`P2mrDescriptorPolicy::Hybrid`] (double-bagged 2-of-2 SHRINCS + secp256k1).
+	/// Defaults to [`P2mrDescriptorPolicy::Auto`]. When restoring a legacy wallet from a seed
+	/// without its store, use [`P2mrDescriptorPolicy::DualLeaf`] and the original tree depth.
+	/// The seed alone cannot distinguish these policies.
 	pub descriptor_policy: P2mrDescriptorPolicy,
 	/// The default spend path used when building and signing transactions.
 	///
@@ -173,7 +178,7 @@ pub struct P2mrWalletConfig {
 impl Default for P2mrWalletConfig {
 	fn default() -> Self {
 		Self {
-			descriptor_policy: P2mrDescriptorPolicy::Hybrid,
+			descriptor_policy: P2mrDescriptorPolicy::Auto,
 			default_spend_path: P2mrSpendPath::Hybrid,
 			shrincs_tree_depth: DEFAULT_SHRINCS_TREE_DEPTH,
 			register_fresh_shrincs_state: false,

@@ -18,7 +18,7 @@ use bdk_wallet::descriptor::IntoWalletDescriptor;
 use bdk_wallet::miniscript::descriptor::KeyMapWrapper;
 use bdk_wallet::shrincs::StateStore as ShrincsStateStoreTrait;
 use bdk_wallet::template::Bip84;
-use bdk_wallet::{KeychainKind, Wallet as BdkWallet};
+use bdk_wallet::{KeychainKind, Wallet as BdkWallet, WalletPersister};
 use bitcoin::bip32::{ChildNumber, DerivationPath, Xpriv, Xpub};
 use bitcoin::key::Secp256k1;
 use bitcoin::secp256k1::PublicKey;
@@ -1460,27 +1460,51 @@ fn build_with_store_internal(
 				BuildError::WalletSetupFailed
 			})?;
 
-		let (receive_desc, change_desc) = match p2mr_cfg.descriptor_policy {
-			P2mrDescriptorPolicy::Hybrid => (
-				format!("mr(multi_mr(2,{}/0/*,shrincs({})))", account, shrincs_pk),
-				format!("mr(multi_mr(2,{}/1/*,shrincs({})))", account, shrincs_pk),
-			),
-			P2mrDescriptorPolicy::DualLeaf => {
-				bdk_wallet::p2mr::wallet_descriptors(&account, &shrincs_pk)
-			},
-		};
-		let initial_spend_path = match p2mr_cfg.descriptor_policy {
-			P2mrDescriptorPolicy::Hybrid => P2mrSpendPath::Hybrid,
-			P2mrDescriptorPolicy::DualLeaf => match p2mr_cfg.default_spend_path {
-				P2mrSpendPath::Hybrid => P2mrSpendPath::Shrincs,
-				other => other,
-			},
-		};
 		let mut p2mr_persister = KVStoreWalletPersister::new_with_secondary_namespace(
 			Arc::clone(&kv_store),
 			crate::io::BDK_WALLET_P2MR_SECONDARY_NAMESPACE,
 			Arc::clone(&logger),
 		);
+		// The stored descriptors already identify the wallet. Never retry a failed load
+		// under a different policy. BDK checks both keychains and the network below.
+		let stored = KVStoreWalletPersister::initialize(&mut p2mr_persister)
+			.map_err(|_| BuildError::ReadFailed)?;
+		if stored.descriptor.is_none()
+			&& !KVStoreSync::list(
+				&*kv_store,
+				crate::io::BDK_WALLET_DESCRIPTOR_PRIMARY_NAMESPACE,
+				crate::io::BDK_WALLET_P2MR_SECONDARY_NAMESPACE,
+			)
+			.map_err(|_| BuildError::ReadFailed)?
+			.is_empty()
+		{
+			log_error!(logger, "Incomplete persisted P2MR wallet metadata");
+			return Err(BuildError::WalletSetupFailed);
+		}
+		let legacy = bdk_wallet::p2mr::wallet_descriptors(&account, &shrincs_pk);
+		let use_dual_leaf = match p2mr_cfg.descriptor_policy {
+			P2mrDescriptorPolicy::Hybrid => false,
+			P2mrDescriptorPolicy::DualLeaf => true,
+			P2mrDescriptorPolicy::Auto => match stored.descriptor {
+				Some(desc) => {
+					desc == legacy.0.parse().map_err(|_| BuildError::WalletSetupFailed)?
+				},
+				None => false,
+			},
+		};
+		let (receive_desc, change_desc, initial_spend_path) = if use_dual_leaf {
+			let path = match p2mr_cfg.default_spend_path {
+				P2mrSpendPath::Hybrid => P2mrSpendPath::Shrincs,
+				other => other,
+			};
+			(legacy.0, legacy.1, path)
+		} else {
+			(
+				format!("mr(multi_mr(2,{}/0/*,shrincs({})))", account, shrincs_pk),
+				format!("mr(multi_mr(2,{}/1/*,shrincs({})))", account, shrincs_pk),
+				P2mrSpendPath::Hybrid,
+			)
+		};
 		let (p2mr_bdk_wallet, p2mr_wallet_was_created) = load_or_create_bdk_wallet(
 			receive_desc,
 			change_desc,
@@ -1537,7 +1561,6 @@ fn build_with_store_internal(
 		let p2mr_signer = crate::wallet::WalletSigner::P2mr {
 			master_xprv: xprv,
 			shrincs_signer,
-			descriptor_policy: p2mr_cfg.descriptor_policy,
 			spend_path: initial_spend_path,
 		};
 		let p2mr_wallet = Wallet::new(
@@ -2379,6 +2402,65 @@ mod tests {
 		fn drop(&mut self) {
 			let _ = std::fs::remove_dir_all(&self.0);
 		}
+	}
+
+	#[test]
+	fn p2mr_preserves_legacy_descriptors_on_restart_and_restore() {
+		use crate::config::{
+			P2mrDescriptorPolicy, P2mrSpendPath, P2mrWalletConfig, ShrincsKeyState,
+		};
+
+		let dir = TestTempDir::new("p2mr-upgrade");
+		let store: Arc<DynStore> = Arc::new(InMemoryStore::new());
+		let build = |store, policy| {
+			let mut builder = NodeBuilder::new();
+			builder.set_log_facade_logger();
+			builder.set_network(bitcoin::Network::Signet);
+			builder.set_storage_dir_path(dir.path().to_string_lossy().into_owned());
+			builder.set_p2mr_wallet(P2mrWalletConfig {
+				descriptor_policy: policy,
+				shrincs_tree_depth: 4,
+				..Default::default()
+			});
+			builder.build_with_store(test_node_entropy([77; 64]), store)
+		};
+
+		let legacy = P2mrDescriptorPolicy::DualLeaf;
+		let default = P2mrWalletConfig::default().descriptor_policy;
+		let original = build(Arc::clone(&store), legacy).unwrap();
+		let first = original.onchain_payment().new_address().unwrap();
+		drop(original);
+
+		// An explicit policy mismatch must leave the original wallet intact.
+		assert!(matches!(
+			build(Arc::clone(&store), P2mrDescriptorPolicy::Hybrid),
+			Err(BuildError::WalletSetupFailed)
+		));
+		let reopened = build(Arc::clone(&store), default).unwrap();
+		assert_eq!(reopened.onchain_payment().p2mr_spend_path(), Some(P2mrSpendPath::Shrincs));
+		let second = reopened.onchain_payment().new_address().unwrap();
+		assert_ne!(first, second);
+		drop(reopened);
+
+		// A partial backup must never be treated as a new wallet.
+		KVStoreSync::remove(
+			&*store,
+			crate::io::BDK_WALLET_CHANGE_DESCRIPTOR_PRIMARY_NAMESPACE,
+			crate::io::BDK_WALLET_P2MR_SECONDARY_NAMESPACE,
+			crate::io::BDK_WALLET_CHANGE_DESCRIPTOR_KEY,
+			false,
+		)
+		.unwrap();
+		assert!(matches!(build(store, default), Err(BuildError::WalletSetupFailed)));
+
+		// A seed-only restore needs the original policy and tree depth.
+		let restored = build(Arc::new(InMemoryStore::new()), legacy).unwrap();
+		assert_eq!(restored.onchain_payment().new_address().unwrap(), first);
+		assert_eq!(restored.onchain_payment().new_address().unwrap(), second);
+		assert_eq!(
+			restored.onchain_payment().shrincs_key_state(),
+			Ok(Some(ShrincsKeyState::Stateless))
+		);
 	}
 
 	#[test]
