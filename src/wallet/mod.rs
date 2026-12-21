@@ -571,11 +571,13 @@ impl Wallet {
 	/// lowers it by whatever the funding transaction for it still lacks, until one fits.
 	pub(crate) fn check_funds_for_new_channel(
 		&self, user_channel_id: u128, amount: FundingAmount, cur_anchor_reserve_sats: u64,
-		new_channel_reserve_sats: u64, utxos: Option<&[OutPoint]>,
+		new_channel_reserve_sats: u64, utxos: Option<&[OutPoint]>, fee_rate: Option<FeeRate>,
 	) -> Result<u64, Error> {
 		// The funds are checked at this fee rate, and the funding transaction is built at it once
 		// the channel is negotiated.
-		let fee_rate = self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
+		let fee_rate = fee_rate.unwrap_or_else(|| {
+			self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding)
+		});
 		let total_anchor_reserve_sats =
 			cur_anchor_reserve_sats.saturating_add(new_channel_reserve_sats);
 
@@ -1928,6 +1930,7 @@ mod tests {
 			cur_anchor_reserve_sats,
 			new_channel_reserve_sats,
 			utxos,
+			None,
 		)
 	}
 
