@@ -16,6 +16,7 @@
 //! uptime. Signing per request avoids that.
 
 use std::collections::HashMap;
+use std::fmt::Write;
 use std::time::SystemTime;
 
 use async_trait::async_trait;
@@ -47,7 +48,7 @@ fn build_token(secret_key: &SecretKey, secp_ctx: &Secp256k1<SignOnly>, now: u64)
 
 	let mut out = String::with_capacity((33 + 64) * 2 + time.len());
 	for b in pubkey.iter().chain(sig.serialize_compact().iter()) {
-		out.push_str(&format!("{:02x}", b));
+		let _ = write!(&mut out, "{:02x}", b);
 	}
 	out.push_str(&time);
 	out
@@ -72,8 +73,11 @@ impl SigsAuthProvider {
 	}
 
 	fn with_clock(
-		key: SecretKey, default_headers: HashMap<String, String>, now: fn() -> u64,
+		key: SecretKey, mut default_headers: HashMap<String, String>, now: fn() -> u64,
 	) -> Self {
+		// Header names are case-insensitive and vss-client keeps whichever spelling it inserts
+		// last, so drop every spelling of a caller's Authorization, not only this one
+		default_headers.retain(|name, _| !name.eq_ignore_ascii_case("Authorization"));
 		Self { key, secp_ctx: Secp256k1::signing_only(), default_headers, now }
 	}
 }
@@ -84,9 +88,6 @@ impl VssHeaderProvider for SigsAuthProvider {
 		&self, _request: &[u8],
 	) -> Result<HashMap<String, String>, VssHeaderProviderError> {
 		let mut headers = self.default_headers.clone();
-		// Header names are case-insensitive and vss-client keeps whichever spelling it inserts
-		// last, so drop every spelling of a caller's Authorization, not only this one
-		headers.retain(|name, _| !name.eq_ignore_ascii_case("Authorization"));
 		headers.insert(
 			"Authorization".to_owned(),
 			build_token(&self.key, &self.secp_ctx, (self.now)()),
@@ -121,8 +122,10 @@ mod tests {
 		SecretKey::from_str(ZEUS_KEY).unwrap()
 	}
 
-	// vss-server's SignatureValidatingAuthorizer::verify, minus the 24 hour window check
-	fn server_accepts(header: &str) -> bool {
+	const VALIDITY_WINDOW_SECS: u64 = 24 * 3600;
+
+	// vss-server's SignatureValidatingAuthorizer::verify, including the 24 hour window check
+	fn server_accepts(header: &str, now: u64) -> bool {
 		if header.len() <= (33 + 64) * 2 {
 			return false;
 		}
@@ -141,7 +144,11 @@ mod tests {
 			Err(_) => return false,
 		};
 		let time = &header[(33 + 64) * 2..];
-		if time.parse::<u64>().is_err() {
+		let signed_at = match time.parse::<u64>() {
+			Ok(t) => t,
+			Err(_) => return false,
+		};
+		if now.abs_diff(signed_at) > VALIDITY_WINDOW_SECS {
 			return false;
 		}
 		let mut msg = SIGNING_CONSTANT.to_vec();
@@ -161,19 +168,22 @@ mod tests {
 
 	#[test]
 	fn server_accepts_the_header() {
-		assert!(server_accepts(ZEUS_HEADER_AT_1760000000));
-		let token = build_token(&zeus_key(), &Secp256k1::signing_only(), unix_time_secs());
-		assert!(server_accepts(&token));
+		assert!(server_accepts(ZEUS_HEADER_AT_1760000000, 1760000000));
+		let now = unix_time_secs();
+		let token = build_token(&zeus_key(), &Secp256k1::signing_only(), now);
+		assert!(server_accepts(&token, now));
 
 		// A header whose time was changed after signing is refused
 		let tampered = ZEUS_HEADER_AT_1760000000.replace("1760000000", "1760086400");
-		assert!(!server_accepts(&tampered));
+		assert!(!server_accepts(&tampered, 1760086400));
 	}
 
-	static CLOCK: AtomicU64 = AtomicU64::new(1760000000);
+	const INITIAL_TIME: u64 = 1760000000;
+	const ADVANCE_25_HOURS_SECS: u64 = 25 * 3600;
+	static CLOCK: AtomicU64 = AtomicU64::new(INITIAL_TIME);
 
 	fn test_clock() -> u64 {
-		CLOCK.fetch_add(86_400, Ordering::SeqCst)
+		CLOCK.fetch_add(ADVANCE_25_HOURS_SECS, Ordering::SeqCst)
 	}
 
 	#[tokio::test]
@@ -186,10 +196,13 @@ mod tests {
 
 		let first = provider.get_headers(&[]).await.unwrap();
 		let second = provider.get_headers(&[]).await.unwrap();
+		let later = INITIAL_TIME + ADVANCE_25_HOURS_SECS;
 
 		assert_eq!(first["Authorization"], ZEUS_HEADER_AT_1760000000);
-		assert!(second["Authorization"].ends_with("1760086400"));
-		assert!(server_accepts(&second["Authorization"]));
+		assert!(server_accepts(&first["Authorization"], INITIAL_TIME));
+		assert!(!server_accepts(&first["Authorization"], later));
+		assert!(second["Authorization"].ends_with(&later.to_string()));
+		assert!(server_accepts(&second["Authorization"], later));
 		assert_eq!(first["X-Client"], "zeus");
 		assert_eq!(second["X-Client"], "zeus");
 		// The caller's Authorization, in any spelling, is not sent alongside the signed one

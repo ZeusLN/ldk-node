@@ -2190,4 +2190,26 @@ mod tests {
 		let node = sanitize_alias(alias);
 		assert_eq!(node.err().unwrap(), BuildError::InvalidNodeAlias);
 	}
+
+	#[cfg(feature = "uniffi")]
+	#[test]
+	fn sigs_auth_rejects_invalid_signing_keys() {
+		use std::collections::HashMap;
+
+		use super::ArcedNodeBuilder;
+
+		let builder = ArcedNodeBuilder::new();
+		let node_entropy = Arc::new(NodeEntropy::from_seed_bytes(vec![42; 64]).unwrap());
+
+		for invalid_key in [vec![], vec![1u8; 31], vec![1u8; 33], vec![0u8; 32]] {
+			let res = builder.build_with_dual_store_and_sigs_auth(
+				Arc::clone(&node_entropy),
+				"http://127.0.0.1:8080/vss".to_owned(),
+				"store_id".to_owned(),
+				invalid_key,
+				HashMap::new(),
+			);
+			assert!(matches!(res, Err(BuildError::KVStoreSetupFailed)));
+		}
+	}
 }
