@@ -54,7 +54,7 @@ use crate::fee_estimator::{
 	P2WPKH_OUTPUT_WEIGHT,
 };
 use crate::logger::{log_debug, log_error, log_info, log_trace, LdkLogger, Logger};
-use crate::payment::store::ConfirmationStatus;
+use crate::payment::store::{ConfirmationStatus, PaymentDetailsUpdate};
 use crate::payment::{PaymentDetails, PaymentDirection, PaymentStatus};
 use crate::types::{Broadcaster, PaymentStore};
 use crate::{Error, FundingAmount};
@@ -211,6 +211,7 @@ impl Wallet {
 					log_error!(self.logger, "Failed to persist wallet: {}", e);
 					Error::PersistenceFailed
 				})?;
+				drop(locked_persister);
 
 				self.update_payment_store(&mut *locked_wallet).map_err(|e| {
 					log_error!(self.logger, "Failed to update payment store: {}", e);
@@ -238,6 +239,12 @@ impl Wallet {
 			log_error!(self.logger, "Failed to persist wallet: {}", e);
 			Error::PersistenceFailed
 		})?;
+		drop(locked_persister);
+
+		self.update_payment_store(&mut *locked_wallet).map_err(|e| {
+			log_error!(self.logger, "Failed to update payment store: {}", e);
+			Error::PersistenceFailed
+		})?;
 
 		Ok(())
 	}
@@ -258,9 +265,11 @@ impl Wallet {
 	fn update_payment_store<'a>(
 		&self, locked_wallet: &'a mut PersistedWallet<KVStoreWalletPersister>,
 	) -> Result<(), Error> {
+		let mut canonical_txids = HashSet::new();
 		for wtx in locked_wallet.transactions() {
 			let id = PaymentId(wtx.tx_node.txid.to_byte_array());
 			let txid = wtx.tx_node.txid;
+			canonical_txids.insert(txid);
 			let (payment_status, confirmation_status) = match wtx.chain_position {
 				bdk_chain::ChainPosition::Confirmed { anchor, .. } => {
 					let confirmation_height = anchor.block_id.height;
@@ -324,6 +333,25 @@ impl Wallet {
 			);
 
 			self.payment_store.insert_or_update(payment)?;
+		}
+
+		// Reconcile pending on-chain payments that are no longer canonical in BDK
+		// (e.g. replaced via RBF or evicted from the mempool). Deeply confirmed
+		// `Succeeded` records are left untouched; if a replaced tx later mines in
+		// a reorg, the loop above restores it to `Confirmed`/`Succeeded`.
+		let stale_onchain = self.payment_store.list_filter(|p| {
+			p.status == PaymentStatus::Pending
+				&& matches!(
+					p.kind,
+					crate::payment::PaymentKind::Onchain { txid, .. }
+						if !canonical_txids.contains(&txid)
+				)
+		});
+		for payment in stale_onchain {
+			let mut update = PaymentDetailsUpdate::new(payment.id);
+			update.status = Some(PaymentStatus::Failed);
+			update.confirmation_status = Some(ConfirmationStatus::Unconfirmed);
+			self.payment_store.update(&update)?;
 		}
 
 		Ok(())
@@ -2253,5 +2281,328 @@ mod tests {
 		assert_eq!(max_fee_at_rate_sats(&tx, FeeRate::from_sat_per_kwu(12_500)), 2_675 + 2 * 3_400);
 		// At 253 sat/kW, that's 54.142 and 68.816 sats, each rounded up.
 		assert_eq!(max_fee_at_rate_sats(&tx, FeeRate::from_sat_per_kwu(253)), 55 + 2 * 69);
+	}
+
+	#[test]
+	fn replaced_unconfirmed_onchain_tx_is_marked_failed() {
+		use lightning::ln::channelmanager::PaymentId;
+
+		use crate::payment::store::ConfirmationStatus;
+		use crate::payment::{PaymentKind, PaymentStatus};
+
+		let wallet = new_test_wallet();
+		let script_pubkey = wallet.get_new_address().unwrap().script_pubkey();
+		let shared_input = TxIn {
+			previous_output: OutPoint { txid: Txid::from_byte_array([42; 32]), vout: 0 },
+			..Default::default()
+		};
+
+		// 1. Observe old closing transaction unconfirmed.
+		let old_tx = Transaction {
+			version: Version::TWO,
+			lock_time: LockTime::ZERO,
+			input: vec![shared_input.clone()],
+			output: vec![TxOut {
+				value: Amount::from_sat(500_000),
+				script_pubkey: script_pubkey.clone(),
+			}],
+		};
+		let old_txid = old_tx.compute_txid();
+		let mut tx_update = TxUpdate::default();
+		tx_update.txs = vec![Arc::new(old_tx)];
+		tx_update.seen_ats = [(old_txid, 1_000)].into();
+		wallet.apply_update(Update { tx_update, ..Default::default() }).unwrap();
+
+		let old_payment = wallet.payment_store.get(&PaymentId(old_txid.to_byte_array())).unwrap();
+		assert_eq!(old_payment.status, PaymentStatus::Pending);
+		assert_eq!(
+			old_payment.kind,
+			PaymentKind::Onchain { txid: old_txid, status: ConfirmationStatus::Unconfirmed }
+		);
+
+		// 2. Replacement closing transaction spends the same input and confirms.
+		let new_tx = Transaction {
+			version: Version::TWO,
+			lock_time: LockTime::ZERO,
+			input: vec![shared_input],
+			output: vec![TxOut { value: Amount::from_sat(499_000), script_pubkey }],
+		};
+		let new_txid = new_tx.compute_txid();
+		let conf_block = BlockId { height: 100, hash: BlockHash::from_byte_array([100; 32]) };
+		let tip_block = BlockId { height: 137, hash: BlockHash::from_byte_array([137; 32]) };
+		let chain = {
+			let locked = wallet.inner.lock().unwrap();
+			locked.latest_checkpoint().insert(conf_block).insert(tip_block)
+		};
+		let mut tx_update = TxUpdate::default();
+		tx_update.txs = vec![Arc::new(new_tx)];
+		tx_update.anchors =
+			[(ConfirmationBlockTime { block_id: conf_block, confirmation_time: 2_000 }, new_txid)]
+				.into();
+		wallet
+			.apply_update(Update { tx_update, chain: Some(chain), ..Default::default() })
+			.unwrap();
+
+		let old_payment = wallet.payment_store.get(&PaymentId(old_txid.to_byte_array())).unwrap();
+		assert_eq!(old_payment.status, PaymentStatus::Failed);
+		assert_eq!(
+			old_payment.kind,
+			PaymentKind::Onchain { txid: old_txid, status: ConfirmationStatus::Unconfirmed }
+		);
+
+		let new_payment = wallet.payment_store.get(&PaymentId(new_txid.to_byte_array())).unwrap();
+		assert_eq!(new_payment.status, PaymentStatus::Succeeded);
+		assert_eq!(
+			new_payment.kind,
+			PaymentKind::Onchain {
+				txid: new_txid,
+				status: ConfirmationStatus::Confirmed {
+					block_hash: conf_block.hash,
+					height: 100,
+					timestamp: 2_000,
+				},
+			}
+		);
+	}
+
+	#[test]
+	fn evicted_unconfirmed_onchain_tx_is_marked_failed() {
+		use lightning::ln::channelmanager::PaymentId;
+
+		use crate::payment::PaymentStatus;
+
+		let wallet = new_test_wallet();
+		let script_pubkey = wallet.get_new_address().unwrap().script_pubkey();
+		let tx = Transaction {
+			version: Version::TWO,
+			lock_time: LockTime::ZERO,
+			input: vec![TxIn {
+				previous_output: OutPoint { txid: Txid::from_byte_array([99; 32]), vout: 0 },
+				..Default::default()
+			}],
+			output: vec![TxOut { value: Amount::from_sat(100_000), script_pubkey }],
+		};
+		let txid = tx.compute_txid();
+		let mut tx_update = TxUpdate::default();
+		tx_update.txs = vec![Arc::new(tx)];
+		tx_update.seen_ats = [(txid, 1_000)].into();
+		wallet.apply_update(Update { tx_update, ..Default::default() }).unwrap();
+
+		assert_eq!(
+			wallet.payment_store.get(&PaymentId(txid.to_byte_array())).unwrap().status,
+			PaymentStatus::Pending
+		);
+
+		wallet.apply_mempool_txs(vec![], vec![(txid, 2_000)]).unwrap();
+
+		assert_eq!(
+			wallet.payment_store.get(&PaymentId(txid.to_byte_array())).unwrap().status,
+			PaymentStatus::Failed
+		);
+	}
+
+	#[test]
+	fn shallow_reorged_onchain_tx_resets_confirmation_status_and_marks_failed() {
+		use lightning::ln::channelmanager::PaymentId;
+
+		use crate::payment::store::ConfirmationStatus;
+		use crate::payment::{PaymentKind, PaymentStatus};
+
+		let wallet = new_test_wallet();
+		let script_pubkey = wallet.get_new_address().unwrap().script_pubkey();
+		let shared_input = TxIn {
+			previous_output: OutPoint { txid: Txid::from_byte_array([55; 32]), vout: 0 },
+			..Default::default()
+		};
+
+		// 1. Confirm old_tx at height 100 (1 conf < ANTI_REORG_DELAY -> still Pending).
+		let old_tx = Transaction {
+			version: Version::TWO,
+			lock_time: LockTime::ZERO,
+			input: vec![shared_input.clone()],
+			output: vec![TxOut {
+				value: Amount::from_sat(300_000),
+				script_pubkey: script_pubkey.clone(),
+			}],
+		};
+		let old_txid = old_tx.compute_txid();
+		let base_block = BlockId { height: 99, hash: BlockHash::from_byte_array([99; 32]) };
+		let old_block = BlockId { height: 100, hash: BlockHash::from_byte_array([100; 32]) };
+		let chain_a = {
+			let locked = wallet.inner.lock().unwrap();
+			locked.latest_checkpoint().insert(base_block).insert(old_block)
+		};
+		let mut tx_update = TxUpdate::default();
+		tx_update.txs = vec![Arc::new(old_tx)];
+		tx_update.anchors =
+			[(ConfirmationBlockTime { block_id: old_block, confirmation_time: 1_000 }, old_txid)]
+				.into();
+		wallet
+			.apply_update(Update { tx_update, chain: Some(chain_a), ..Default::default() })
+			.unwrap();
+
+		let old_payment = wallet.payment_store.get(&PaymentId(old_txid.to_byte_array())).unwrap();
+		assert_eq!(old_payment.status, PaymentStatus::Pending);
+		assert_eq!(
+			old_payment.kind,
+			PaymentKind::Onchain {
+				txid: old_txid,
+				status: ConfirmationStatus::Confirmed {
+					block_hash: old_block.hash,
+					height: 100,
+					timestamp: 1_000,
+				},
+			}
+		);
+
+		// 2. Reorg at height 100 replaces old_tx with new_tx.
+		let new_tx = Transaction {
+			version: Version::TWO,
+			lock_time: LockTime::ZERO,
+			input: vec![shared_input],
+			output: vec![TxOut { value: Amount::from_sat(299_000), script_pubkey }],
+		};
+		let new_txid = new_tx.compute_txid();
+		let new_block = BlockId { height: 100, hash: BlockHash::from_byte_array([200; 32]) };
+		let tip_block = BlockId { height: 101, hash: BlockHash::from_byte_array([201; 32]) };
+		let chain_b = {
+			let locked = wallet.inner.lock().unwrap();
+			let base_cp = locked.latest_checkpoint().get(99).unwrap();
+			base_cp.insert(new_block).insert(tip_block)
+		};
+		let mut tx_update = TxUpdate::default();
+		tx_update.txs = vec![Arc::new(new_tx)];
+		tx_update.anchors =
+			[(ConfirmationBlockTime { block_id: new_block, confirmation_time: 2_000 }, new_txid)]
+				.into();
+		wallet
+			.apply_update(Update { tx_update, chain: Some(chain_b), ..Default::default() })
+			.unwrap();
+
+		let old_payment = wallet.payment_store.get(&PaymentId(old_txid.to_byte_array())).unwrap();
+		assert_eq!(old_payment.status, PaymentStatus::Failed);
+		assert_eq!(
+			old_payment.kind,
+			PaymentKind::Onchain { txid: old_txid, status: ConfirmationStatus::Unconfirmed }
+		);
+	}
+
+	#[test]
+	fn failed_onchain_tx_recovers_if_later_confirmed() {
+		use lightning::ln::channelmanager::PaymentId;
+
+		use crate::payment::store::ConfirmationStatus;
+		use crate::payment::{PaymentKind, PaymentStatus};
+
+		let wallet = new_test_wallet();
+		let script_pubkey = wallet.get_new_address().unwrap().script_pubkey();
+		let tx = Transaction {
+			version: Version::TWO,
+			lock_time: LockTime::ZERO,
+			input: vec![TxIn {
+				previous_output: OutPoint { txid: Txid::from_byte_array([77; 32]), vout: 0 },
+				..Default::default()
+			}],
+			output: vec![TxOut { value: Amount::from_sat(150_000), script_pubkey }],
+		};
+		let txid = tx.compute_txid();
+
+		// 1. Seen unconfirmed, then evicted -> Failed.
+		let mut tx_update = TxUpdate::default();
+		tx_update.txs = vec![Arc::new(tx.clone())];
+		tx_update.seen_ats = [(txid, 1_000)].into();
+		wallet.apply_update(Update { tx_update, ..Default::default() }).unwrap();
+		wallet.apply_mempool_txs(vec![], vec![(txid, 2_000)]).unwrap();
+		assert_eq!(
+			wallet.payment_store.get(&PaymentId(txid.to_byte_array())).unwrap().status,
+			PaymentStatus::Failed
+		);
+
+		// 2. Later mined and reaches ANTI_REORG_DELAY -> recovers to Confirmed + Succeeded.
+		let conf_block = BlockId { height: 100, hash: BlockHash::from_byte_array([100; 32]) };
+		let tip_block = BlockId { height: 110, hash: BlockHash::from_byte_array([110; 32]) };
+		let chain = {
+			let locked = wallet.inner.lock().unwrap();
+			locked.latest_checkpoint().insert(conf_block).insert(tip_block)
+		};
+		let mut tx_update = TxUpdate::default();
+		tx_update.txs = vec![Arc::new(tx)];
+		tx_update.anchors =
+			[(ConfirmationBlockTime { block_id: conf_block, confirmation_time: 3_000 }, txid)]
+				.into();
+		wallet
+			.apply_update(Update { tx_update, chain: Some(chain), ..Default::default() })
+			.unwrap();
+
+		let recovered = wallet.payment_store.get(&PaymentId(txid.to_byte_array())).unwrap();
+		assert_eq!(recovered.status, PaymentStatus::Succeeded);
+		assert_eq!(
+			recovered.kind,
+			PaymentKind::Onchain {
+				txid,
+				status: ConfirmationStatus::Confirmed {
+					block_hash: conf_block.hash,
+					height: 100,
+					timestamp: 3_000,
+				},
+			}
+		);
+	}
+
+	#[test]
+	fn reconciling_stale_onchain_tx_leaves_lightning_and_succeeded_payments_alone() {
+		use lightning::ln::channelmanager::PaymentId;
+		use lightning_types::payment::PaymentHash;
+
+		use crate::payment::store::ConfirmationStatus;
+		use crate::payment::{PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus};
+
+		let wallet = new_test_wallet();
+
+		// Insert a pending Bolt11 payment and a succeeded historical on-chain payment
+		// whose txid is not in BDK.
+		let ln_id = PaymentId([11; 32]);
+		let ln_payment = PaymentDetails::new(
+			ln_id,
+			PaymentKind::Bolt11 {
+				hash: PaymentHash([11; 32]),
+				preimage: None,
+				secret: None,
+				bolt11_invoice: None,
+				description: None,
+			},
+			Some(50_000),
+			None,
+			PaymentDirection::Outbound,
+			PaymentStatus::Pending,
+		);
+		wallet.payment_store.insert_or_update(ln_payment).unwrap();
+
+		let historical_txid = Txid::from_byte_array([22; 32]);
+		let historical_id = PaymentId(historical_txid.to_byte_array());
+		let historical_payment = PaymentDetails::new(
+			historical_id,
+			PaymentKind::Onchain {
+				txid: historical_txid,
+				status: ConfirmationStatus::Confirmed {
+					block_hash: BlockHash::from_byte_array([22; 32]),
+					height: 50,
+					timestamp: 500,
+				},
+			},
+			Some(200_000_000),
+			Some(1_000_000),
+			PaymentDirection::Inbound,
+			PaymentStatus::Succeeded,
+		);
+		wallet.payment_store.insert_or_update(historical_payment.clone()).unwrap();
+
+		// Trigger reconciliation via apply_mempool_txs.
+		wallet.apply_mempool_txs(vec![], vec![]).unwrap();
+
+		assert_eq!(wallet.payment_store.get(&ln_id).unwrap().status, PaymentStatus::Pending);
+		let persisted_historical = wallet.payment_store.get(&historical_id).unwrap();
+		assert_eq!(persisted_historical.status, PaymentStatus::Succeeded);
+		assert_eq!(persisted_historical.kind, historical_payment.kind);
 	}
 }
