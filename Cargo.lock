@@ -381,7 +381,7 @@ dependencies = [
 [[package]]
 name = "bdk_shrincs"
 version = "0.1.0"
-source = "git+https://github.com/ZeusLN/bdk-hashstone?rev=de7038b5795ef74ea1f69aa6b5ad96a37f23dd9d#de7038b5795ef74ea1f69aa6b5ad96a37f23dd9d"
+source = "git+https://github.com/ZeusLN/bdk-hashstone?rev=b20a8b2da10408a5c3888c7697bda1843d6f7e8b#b20a8b2da10408a5c3888c7697bda1843d6f7e8b"
 dependencies = [
  "bitcoin_hashes",
 ]
@@ -416,10 +416,10 @@ dependencies = [
 [[package]]
 name = "bdk_wallet"
 version = "4.0.0-alpha.0"
-source = "git+https://github.com/ZeusLN/bdk-hashstone?rev=de7038b5795ef74ea1f69aa6b5ad96a37f23dd9d#de7038b5795ef74ea1f69aa6b5ad96a37f23dd9d"
+source = "git+https://github.com/ZeusLN/bdk-hashstone?rev=b20a8b2da10408a5c3888c7697bda1843d6f7e8b#b20a8b2da10408a5c3888c7697bda1843d6f7e8b"
 dependencies = [
  "bdk_chain",
- "bdk_shrincs 0.1.0 (git+https://github.com/ZeusLN/bdk-hashstone?rev=de7038b5795ef74ea1f69aa6b5ad96a37f23dd9d)",
+ "bdk_shrincs 0.1.0 (git+https://github.com/ZeusLN/bdk-hashstone?rev=b20a8b2da10408a5c3888c7697bda1843d6f7e8b)",
  "bdk_tx",
  "bitcoin",
  "miniscript",

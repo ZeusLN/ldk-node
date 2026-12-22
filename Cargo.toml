@@ -58,7 +58,7 @@ lightning-macros = { git = "https://github.com/ZeusLN/rust-lightning", rev = "76
 bdk_chain = { version = "0.23.0", default-features = false, features = ["std"] }
 bdk_esplora = { version = "0.22.0", default-features = false, features = ["async-https-rustls", "tokio"]}
 bdk_electrum = { version = "0.24.0", default-features = false, features = ["use-rustls-ring"]}
-bdk_wallet = { git = "https://github.com/ZeusLN/bdk-hashstone", rev = "de7038b5795ef74ea1f69aa6b5ad96a37f23dd9d", default-features = false, features = ["std"] }
+bdk_wallet = { git = "https://github.com/ZeusLN/bdk-hashstone", rev = "b20a8b2da10408a5c3888c7697bda1843d6f7e8b", default-features = false, features = ["std"] }
 
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rustls = { version = "0.23", default-features = false }

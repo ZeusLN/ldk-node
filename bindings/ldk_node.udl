@@ -323,6 +323,7 @@ enum P2mrDescriptorPolicy {
 	"HashstoneThreeLeaf",
 	"TripleBagged",
 	"DoubleProtection",
+	"SingleProtection",
 };
 
 enum P2mrSpendPath {

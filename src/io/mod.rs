@@ -80,7 +80,7 @@ pub(crate) const BDK_WALLET_INDEXER_KEY: &str = "indexer";
 pub(crate) const BDK_WALLET_P2MR_SECONDARY_NAMESPACE: &str = "p2mr";
 pub(crate) const BDK_WALLET_P2MR_TRIPLE_SECONDARY_NAMESPACE: &str = "p2mr_triple";
 pub(crate) const BDK_WALLET_P2MR_DOUBLE_SECONDARY_NAMESPACE: &str = "p2mr_double";
-pub(crate) const BDK_WALLET_P2MR_LOWEST_FEE_SECONDARY_NAMESPACE: &str = "p2mr_lowest_fee";
+pub(crate) const BDK_WALLET_P2MR_SINGLE_SECONDARY_NAMESPACE: &str = "p2mr_single";
 
 /// The closed channel information will be persisted under this prefix.
 pub(crate) const CLOSED_CHANNEL_INFO_PERSISTENCE_PRIMARY_NAMESPACE: &str = "closed_channels";

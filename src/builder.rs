@@ -1580,6 +1580,25 @@ fn build_with_store_internal(
 					(recv, chg, Some(p521_root))
 				},
 				P2mrDescriptorPolicy::DoubleProtection => unreachable!(),
+				P2mrDescriptorPolicy::SingleProtection => {
+					let p521_root = bdk_wallet::p2mr::p521_master(&seed_bytes).map_err(|e| {
+						log_error!(logger, "Failed to derive P-521 master key: {}", e);
+						BuildError::WalletSetupFailed
+					})?;
+					let p521_account =
+						bdk_wallet::p2mr::p521_account_xpub(&p521_root, network_kind, 2).map_err(
+							|e| {
+								log_error!(logger, "Failed to derive P-521 account xpub: {}", e);
+								BuildError::WalletSetupFailed
+							},
+						)?;
+					let (recv, chg) = bdk_wallet::p2mr::wallet_descriptors_single_protection(
+						&account,
+						&p521_account,
+						&shrincs_pk,
+					);
+					(recv, chg, Some(p521_root))
+				},
 			};
 			let initial_spend_path = match p2mr_cfg.descriptor_policy {
 				P2mrDescriptorPolicy::Hybrid => P2mrSpendPath::Hybrid,
@@ -1590,7 +1609,8 @@ fn build_with_store_internal(
 					},
 					other => other,
 				},
-				P2mrDescriptorPolicy::HashstoneThreeLeaf => match p2mr_cfg.default_spend_path {
+				P2mrDescriptorPolicy::HashstoneThreeLeaf
+				| P2mrDescriptorPolicy::SingleProtection => match p2mr_cfg.default_spend_path {
 					P2mrSpendPath::Hybrid | P2mrSpendPath::TripleBagged => P2mrSpendPath::Ecc,
 					other => other,
 				},
@@ -1810,17 +1830,18 @@ fn build_with_store_internal(
 			wallet.set_p2mr_double_protection_subwallet(Arc::new(dbl_wallet));
 		}
 
-		// Initialize isolated Lowest Fee P2MR sub-wallet (`secp256k1 OR SHRINCS`) on
-		// deterministic paths (`m/360'/coin'/6'` for ECC and `m/360'/coin'/7'` for SHRINCS)
-		// under namespace `"p2mr_lowest_fee"`.
+		// Initialize isolated Single Protection P2MR sub-wallet
+		// (`secp256k1 -> (secp256k1 + P-521) -> SHRINCS`) on deterministic paths
+		// (`m/360'/coin'/6'` for ECC, `m/360'/coin'/2'` for P-521, and `m/360'/coin'/7'` for
+		// SHRINCS) under namespace `"p2mr_single"`.
 		{
 			let low_acct_path = DerivationPath::from_str(&format!("m/360'/{}'/6'", coin_type))
 				.map_err(|e| {
-					log_error!(logger, "Failed to parse lowest-fee P2MR account path: {}", e);
+					log_error!(logger, "Failed to parse single-protection P2MR account path: {}", e);
 					BuildError::WalletSetupFailed
 				})?;
 			let low_acct_xprv = xprv.derive_priv(&secp_wallet, &low_acct_path).map_err(|e| {
-				log_error!(logger, "Failed to derive lowest-fee P2MR account key: {}", e);
+				log_error!(logger, "Failed to derive single-protection P2MR account key: {}", e);
 				BuildError::WalletSetupFailed
 			})?;
 			let low_acct_xpub = Xpub::from_priv(&secp_wallet, &low_acct_xprv);
@@ -1828,25 +1849,52 @@ fn build_with_store_internal(
 
 			let low_shrincs_path = DerivationPath::from_str(&format!("m/360'/{}'/7'", coin_type))
 				.map_err(|e| {
-				log_error!(logger, "Failed to parse lowest-fee SHRINCS path: {}", e);
+				log_error!(logger, "Failed to parse single-protection SHRINCS path: {}", e);
 				BuildError::WalletSetupFailed
 			})?;
 			let low_shrincs_seed =
 				bdk_wallet::shrincs::seed_from_xprv(&secp_wallet, &xprv, &low_shrincs_path)
 					.map_err(|e| {
-						log_error!(logger, "Failed to derive lowest-fee SHRINCS seed: {}", e);
+						log_error!(
+							logger,
+							"Failed to derive single-protection SHRINCS seed: {}",
+							e
+						);
 						BuildError::WalletSetupFailed
 					})?;
 			let (low_shrincs_sk, low_shrincs_pk) =
 				bdk_wallet::shrincs::scheme::keygen(&low_shrincs_seed, structure).map_err(|e| {
-					log_error!(logger, "Failed to generate lowest-fee SHRINCS key: {}", e);
+					log_error!(logger, "Failed to generate single-protection SHRINCS key: {}", e);
 					BuildError::WalletSetupFailed
 				})?;
+			let low_p521_root = bdk_wallet::p2mr::p521_master(&seed_bytes).map_err(|e| {
+				log_error!(
+					logger,
+					"Failed to derive P-521 master key for single protection: {}",
+					e
+				);
+				BuildError::WalletSetupFailed
+			})?;
+			let low_p521_account =
+				bdk_wallet::p2mr::p521_account_xpub(&low_p521_root, network_kind, 2).map_err(
+					|e| {
+						log_error!(
+							logger,
+							"Failed to derive P-521 account xpub for single protection: {}",
+							e
+						);
+						BuildError::WalletSetupFailed
+					},
+				)?;
 			let (low_receive_desc, low_change_desc) =
-				bdk_wallet::p2mr::wallet_descriptors(&low_account, &low_shrincs_pk);
+				bdk_wallet::p2mr::wallet_descriptors_single_protection(
+					&low_account,
+					&low_p521_account,
+					&low_shrincs_pk,
+				);
 			let mut low_persister = KVStoreWalletPersister::new_with_secondary_namespace(
 				Arc::clone(&kv_store),
-				crate::io::BDK_WALLET_P2MR_LOWEST_FEE_SECONDARY_NAMESPACE,
+				crate::io::BDK_WALLET_P2MR_SINGLE_SECONDARY_NAMESPACE,
 				Arc::clone(&logger),
 			);
 			let (low_bdk_wallet, low_wallet_was_created) = load_or_create_bdk_wallet(
@@ -1861,14 +1909,14 @@ fn build_with_store_internal(
 				.map_err(|e| {
 					log_error!(
 						logger,
-						"Failed to open local SHRINCS state store for lowest fee at {}: {}",
+						"Failed to open local SHRINCS state store for single protection at {}: {}",
 						state_dir.display(),
 						e
 					);
 					BuildError::StoragePathAccessFailed
 				})?;
 			let low_existing_state = low_state_store.state(&low_shrincs_pk).map_err(|e| {
-				log_error!(logger, "Failed to read lowest-fee SHRINCS state: {}", e);
+				log_error!(logger, "Failed to read single-protection SHRINCS state: {}", e);
 				BuildError::ReadFailed
 			})?;
 			if low_existing_state.is_none()
@@ -1876,7 +1924,11 @@ fn build_with_store_internal(
 				&& low_wallet_was_created
 			{
 				low_state_store.register(&low_shrincs_pk).map_err(|e| {
-					log_error!(logger, "Failed to register lowest-fee SHRINCS key state: {}", e);
+					log_error!(
+						logger,
+						"Failed to register single-protection SHRINCS key state: {}",
+						e
+					);
 					BuildError::WriteFailed
 				})?;
 			}
@@ -1886,9 +1938,9 @@ fn build_with_store_internal(
 			);
 			let low_signer = crate::wallet::WalletSigner::P2mr {
 				master_xprv: xprv,
-				p521_master: None,
+				p521_master: Some(low_p521_root),
 				shrincs_signer: low_shrincs_signer,
-				descriptor_policy: P2mrDescriptorPolicy::DualLeaf,
+				descriptor_policy: P2mrDescriptorPolicy::SingleProtection,
 				spend_path: multi_leaf_initial_spend,
 			};
 			let low_wallet = Wallet::new(
