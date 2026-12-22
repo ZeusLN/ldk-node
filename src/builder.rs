@@ -2351,10 +2351,11 @@ fn build_with_store_internal(
 			log_error!(logger, "Failed to open local SHRINCS counter store: {}", e);
 			BuildError::WalletSetupFailed
 		})?;
+		let our_node_id = keys_manager.get_node_id(lightning::sign::Recipient::Node).ok();
 		let factory =
 			crate::pq::LocalPqChannelSignerFactory::new(seed_bytes, config.network, shrincs_store);
 		Some(Arc::new(crate::pq::PqChannelManager::new(
-			crate::pq::PqChannelManagerConfig::default(),
+			crate::pq::PqChannelManagerConfig { our_node_id, ..Default::default() },
 			factory,
 		)))
 	} else {

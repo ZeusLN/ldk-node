@@ -12,12 +12,10 @@
 //! never synced to VSS) so channel SHRINCS signing counters are persisted atomically before
 //! signing and safely fall back to stateless (`5,777 B`) signatures on restore.
 
-use std::path::Path;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use bdk_wallet::shrincs::{
-	FileStateStore, KeyState, PublicKey as BdkShrincsPk, StateStore as BdkStateStore, Structure,
-};
 use bitcoin::hashes::sha256::Hash as Sha256;
 use bitcoin::hashes::{Hash, HashEngine};
 use bitcoin::Network;
@@ -28,13 +26,14 @@ pub use lightning::ln::chan_utils_p2mr::{PqChannelMode, PQ_MAX_ACCEPTED_HTLCS};
 pub use lightning::ln::pq_channel::{
 	build_pq_splice_transaction, CounterpartyCloseOutcome, HolderForceCloseBundle,
 	PqAcceptChannelMsg, PqChannelDetails, PqChannelError, PqChannelEvent, PqChannelManager,
-	PqChannelManagerConfig, PqChannelPhase, PqChannelReadyMsg, PqChannelSignerFactory,
-	PqChannelState, PqClosingSignedMsg, PqCommitmentSignedMsg, PqFundingCreatedMsg,
-	PqFundingSignedMsg, PqOpenChannelMsg, PqRevokeAndAckMsg, PqShutdownMsg, PqSpliceAckMsg,
-	PqSpliceInitMsg, PqSpliceLockedMsg, PqUpdateAddHtlcMsg, PqUpdateFailHtlcMsg,
-	PqUpdateFulfillHtlcMsg, PqWireMessage, DEFAULT_SHRINCS_ROTATION_THRESHOLD, PQ_MSG_SHUTDOWN,
+	PqChannelManagerConfig, PqChannelPhase, PqChannelReadyMsg, PqChannelReestablishMsg,
+	PqChannelSignerFactory, PqChannelState, PqClosingSignedMsg, PqCommitmentSignedMsg,
+	PqFundingCreatedMsg, PqFundingSignedMsg, PqOpenChannelMsg, PqRevokeAndAckMsg, PqShutdownMsg,
+	PqSpliceAckMsg, PqSpliceInitMsg, PqSpliceLockedMsg, PqTurnState, PqUpdateAddHtlcMsg,
+	PqUpdateFailHtlcMsg, PqUpdateFulfillHtlcMsg, PqUpdateNoopMsg, PqWireMessage, PqYieldMsg,
+	DEFAULT_SHRINCS_ROTATION_THRESHOLD, PQ_MSG_CHANNEL_REESTABLISH, PQ_MSG_SHUTDOWN,
 	PQ_MSG_SPLICE_ACK, PQ_MSG_SPLICE_INIT, PQ_MSG_SPLICE_LOCKED, PQ_MSG_UPDATE_ADD_HTLC,
-	PQ_MSG_UPDATE_FAIL_HTLC, PQ_MSG_UPDATE_FULFILL_HTLC,
+	PQ_MSG_UPDATE_FAIL_HTLC, PQ_MSG_UPDATE_FULFILL_HTLC, PQ_MSG_UPDATE_NOOP, PQ_MSG_YIELD,
 };
 pub use lightning::ln::pq_gossip::{
 	channel_update_gossip_digest, decode_channel_update_shrincs_tlv,
@@ -61,7 +60,8 @@ pub use lightning::ln::pq_transport::{
 	NODE_ANNOUNCEMENT_TLV_MLKEM768_PK, PQ_ACT_ONE_LEN, PQ_ACT_THREE_LEN, PQ_ACT_TWO_LEN,
 };
 pub use lightning::sign::pq::{
-	InMemoryPqChannelSigner, PqChannelSigner, PqRole, DEFAULT_SHRINCS_TREE_DEPTH,
+	InMemoryPqChannelSigner, PqChannelSigner, PqRole, DEFAULT_MOBILE_FUNDING_DEPTH,
+	DEFAULT_SHRINCS_TREE_DEPTH, MAX_FUNDING_SHRINCS_DEPTH,
 };
 pub use lightning_types::features::{ChannelCryptoPolicy, PqNegotiationError};
 
@@ -77,6 +77,12 @@ pub struct StatelessShrincsCounterStore;
 impl ShrincsCounterStore for StatelessShrincsCounterStore {
 	fn allocate_counter(
 		&self, _pubkey: &ShrincsPublicKey, _capacity: u64,
+	) -> Result<Option<u64>, ()> {
+		Ok(None)
+	}
+
+	fn reserve_leaf(
+		&self, _pubkey: &ShrincsPublicKey, _leaf_index: u64, _capacity: u64,
 	) -> Result<Option<u64>, ()> {
 		Ok(None)
 	}
@@ -153,52 +159,86 @@ pub fn derive_node_mlkem768_keypair(seed_bytes: &[u8; 64], network: Network) -> 
 	PqTransportKeypair::derive_from_seed(&derived_seed)
 }
 
-/// Local-only durable [`ShrincsCounterStore`] backed by `bdk_wallet::shrincs::FileStateStore`
-/// in `<storage_dir_path>/shrincs_state` (never synced to VSS).
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct LocalKeyCounterEntry {
+	next_sequential: u64,
+	#[serde(default)]
+	used_leaves: BTreeSet<u64>,
+}
+
+/// Local-only durable [`ShrincsCounterStore`] persisted atomically under
+/// `<storage_dir_path>/shrincs_state/channel_leaves.json` (never synced to VSS).
 ///
-/// Any SHRINCS key not registered in this local store (for example, after restoring a wallet
-/// from seed on a new device) automatically returns `Ok(None)`, triggering the stateless
-/// (`5,777 B`) SLH-DSA signing path without risking stateful counter reuse.
+/// Tracks exact per-leaf reservations for `ClosingBalanced` funding trees (commitments +
+/// 16 shallow closing leaves) and per-commitment HTLC trees. Any SHRINCS key not registered
+/// in this local store (for example, after restoring a wallet from seed on a new device)
+/// automatically returns `Ok(None)`, triggering the stateless (`5,777 B`) SLH-DSA signing
+/// path without risking stateful counter reuse.
 pub struct FileShrincsCounterStore {
-	inner: Mutex<FileStateStore>,
+	path: PathBuf,
+	entries: Mutex<HashMap<String, LocalKeyCounterEntry>>,
 }
 
 impl FileShrincsCounterStore {
 	/// Opens or creates the local SHRINCS counter store directory.
 	pub fn open(dir: &Path) -> Result<Self, std::io::Error> {
-		let store = FileStateStore::open(dir)
-			.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
-		Ok(Self { inner: Mutex::new(store) })
+		std::fs::create_dir_all(dir)?;
+		let path = dir.join("channel_leaves.json");
+		let entries = if path.exists() {
+			let raw = std::fs::read_to_string(&path)?;
+			serde_json::from_str(&raw).unwrap_or_default()
+		} else {
+			HashMap::new()
+		};
+		Ok(Self { path, entries: Mutex::new(entries) })
+	}
+
+	fn key_hex(pubkey: &ShrincsPublicKey) -> String {
+		crate::hex_utils::to_string(pubkey)
+	}
+
+	fn persist_locked(&self, map: &HashMap<String, LocalKeyCounterEntry>) -> Result<(), ()> {
+		let tmp = self.path.with_extension("json.tmp");
+		let body = serde_json::to_vec(map).map_err(|_| ())?;
+		std::fs::write(&tmp, body).map_err(|_| ())?;
+		std::fs::rename(&tmp, &self.path).map_err(|_| ())?;
+		Ok(())
 	}
 
 	/// Registers a newly generated SHRINCS key at counter `0`.
 	///
 	/// Must ONLY be called for brand-new keys generated locally, never on restored keys.
 	pub fn register_fresh_key(&self, pubkey: &ShrincsPublicKey) -> Result<(), ()> {
-		let pk = BdkShrincsPk::from_bytes(*pubkey);
-		let mut guard = self.inner.lock().map_err(|_| ())?;
-		if guard.state(&pk).map_err(|_| ())?.is_none() {
-			guard.register(&pk).map_err(|_| ())?;
+		let mut guard = self.entries.lock().map_err(|_| ())?;
+		let k = Self::key_hex(pubkey);
+		if !guard.contains_key(&k) {
+			guard.insert(k, LocalKeyCounterEntry::default());
+			self.persist_locked(&guard)?;
 		}
 		Ok(())
 	}
 
 	/// Registers all 5 role keys of a freshly opened PQ channel.
 	pub fn register_fresh_channel_keys(&self, keys: &PqChannelPublicKeys) -> Result<(), ()> {
-		self.register_fresh_key(&keys.funding_shrincs)?;
-		self.register_fresh_key(&keys.htlc_shrincs)?;
-		self.register_fresh_key(&keys.delayed_payment_shrincs)?;
-		self.register_fresh_key(&keys.payment_shrincs)?;
-		self.register_fresh_key(&keys.revocation_shrincs)?;
-		Ok(())
-	}
-
-	fn structure_for_capacity(capacity: u64) -> Option<Structure> {
-		if capacity == 0 || !capacity.is_power_of_two() {
-			return None;
+		let mut guard = self.entries.lock().map_err(|_| ())?;
+		let mut changed = false;
+		for pk in [
+			&keys.funding_shrincs,
+			&keys.htlc_shrincs,
+			&keys.delayed_payment_shrincs,
+			&keys.payment_shrincs,
+			&keys.revocation_shrincs,
+		] {
+			let k = Self::key_hex(pk);
+			if !guard.contains_key(&k) {
+				guard.insert(k, LocalKeyCounterEntry::default());
+				changed = true;
+			}
 		}
-		let depth = capacity.trailing_zeros() as u8;
-		Structure::balanced(depth).ok()
+		if changed {
+			self.persist_locked(&guard)?;
+		}
+		Ok(())
 	}
 }
 
@@ -206,20 +246,55 @@ impl ShrincsCounterStore for FileShrincsCounterStore {
 	fn allocate_counter(
 		&self, pubkey: &ShrincsPublicKey, capacity: u64,
 	) -> Result<Option<u64>, ()> {
-		let structure = Self::structure_for_capacity(capacity).ok_or(())?;
-		let pk = BdkShrincsPk::from_bytes(*pubkey);
-		let mut guard = self.inner.lock().map_err(|_| ())?;
-		guard.reserve(&pk, structure).map_err(|_| ())
+		let mut guard = self.entries.lock().map_err(|_| ())?;
+		let k = Self::key_hex(pubkey);
+		let Some(entry) = guard.get_mut(&k) else {
+			return Ok(None);
+		};
+		while entry.next_sequential < capacity && entry.used_leaves.contains(&entry.next_sequential) {
+			entry.next_sequential += 1;
+		}
+		if entry.next_sequential >= capacity {
+			return Ok(None);
+		}
+		let allocated = entry.next_sequential;
+		entry.used_leaves.insert(allocated);
+		entry.next_sequential = allocated + 1;
+		self.persist_locked(&guard)?;
+		Ok(Some(allocated))
+	}
+
+	fn reserve_leaf(
+		&self, pubkey: &ShrincsPublicKey, leaf_index: u64, capacity: u64,
+	) -> Result<Option<u64>, ()> {
+		if leaf_index >= capacity {
+			return Ok(None);
+		}
+		let mut guard = self.entries.lock().map_err(|_| ())?;
+		let k = Self::key_hex(pubkey);
+		// Auto-track freshly derived depth-8 per-commitment HTLC keys (`capacity == 256`) on
+		// live devices while keeping an empty post-restore store strictly stateless.
+		if !guard.contains_key(&k) && capacity == 256 && !guard.is_empty() {
+			guard.insert(k.clone(), LocalKeyCounterEntry::default());
+		}
+		let Some(entry) = guard.get_mut(&k) else {
+			return Ok(None);
+		};
+		if !entry.used_leaves.insert(leaf_index) {
+			return Err(());
+		}
+		if leaf_index == entry.next_sequential {
+			entry.next_sequential = leaf_index + 1;
+		}
+		self.persist_locked(&guard)?;
+		Ok(Some(leaf_index))
 	}
 
 	fn remaining_stateful(&self, pubkey: &ShrincsPublicKey, capacity: u64) -> Option<u64> {
-		let pk = BdkShrincsPk::from_bytes(*pubkey);
-		let guard = self.inner.lock().ok()?;
-		match guard.state(&pk).ok()? {
-			Some(KeyState::Next(next)) => Some(capacity.saturating_sub(next)),
-			Some(KeyState::Exhausted) => Some(0),
-			None => None,
-		}
+		let guard = self.entries.lock().ok()?;
+		let entry = guard.get(&Self::key_hex(pubkey))?;
+		let used = entry.used_leaves.iter().filter(|&&idx| idx < capacity).count() as u64;
+		Some(capacity.saturating_sub(used))
 	}
 }
 
@@ -238,16 +313,25 @@ const PQ_CHANNEL_SIGNER_DOMAIN: &[u8] = b"ldk-node/pq-channel/signer-v1";
 pub struct LocalPqChannelSignerFactory {
 	seed_bytes: [u8; 64],
 	network: Network,
+	funding_depth: u8,
 	counter_store: Arc<FileShrincsCounterStore>,
 }
 
 impl LocalPqChannelSignerFactory {
-	/// Constructs a signer factory from the node entropy seed, network, and local SHRINCS counter
-	/// store.
+	/// Constructs a signer factory with default mobile `ClosingBalanced` funding depth
+	/// (`DEFAULT_MOBILE_FUNDING_DEPTH = 14`, `16,384` commits + 16 shallow closing leaves).
 	pub fn new(
 		seed_bytes: [u8; 64], network: Network, counter_store: Arc<FileShrincsCounterStore>,
 	) -> Self {
-		Self { seed_bytes, network, counter_store }
+		Self::new_with_depth(seed_bytes, network, DEFAULT_MOBILE_FUNDING_DEPTH, counter_store)
+	}
+
+	/// Constructs a signer factory with an explicit `ClosingBalanced` funding tree depth (`1..=20`).
+	pub fn new_with_depth(
+		seed_bytes: [u8; 64], network: Network, funding_depth: u8,
+		counter_store: Arc<FileShrincsCounterStore>,
+	) -> Self {
+		Self { seed_bytes, network, funding_depth, counter_store }
 	}
 }
 
@@ -276,7 +360,7 @@ impl PqChannelSignerFactory for LocalPqChannelSignerFactory {
 		let signer = InMemoryPqChannelSigner::new_with_depth(
 			channel_seed,
 			mode,
-			DEFAULT_SHRINCS_TREE_DEPTH,
+			self.funding_depth,
 			0,
 			Arc::clone(&self.counter_store) as Arc<dyn ShrincsCounterStore>,
 		)

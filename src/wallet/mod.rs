@@ -467,6 +467,7 @@ impl Wallet {
 						let total = match structure.shape() {
 							ShrincsShape::Balanced => 1u64.checked_shl(structure.depth() as u32),
 							ShrincsShape::Unbalanced => Some(u64::from(structure.depth()) + 1),
+							ShrincsShape::ClosingBalanced => structure.capacity(),
 						};
 						let remaining = total.map(|t| t.saturating_sub(next_counter)).unwrap_or(0);
 						if remaining == 0 {
