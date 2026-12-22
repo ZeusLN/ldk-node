@@ -351,7 +351,9 @@ pub enum PaymentKind {
 	/// An on-chain payment.
 	///
 	/// Payments of this kind will be considered pending until the respective transaction has
-	/// reached [`ANTI_REORG_DELAY`] confirmations on-chain.
+	/// reached [`ANTI_REORG_DELAY`] confirmations on-chain. If a pending transaction is replaced
+	/// (e.g., via RBF), evicted from the mempool, or reorged out, its status transitions to
+	/// [`PaymentStatus::Failed`].
 	///
 	/// [`ANTI_REORG_DELAY`]: lightning::chain::channelmonitor::ANTI_REORG_DELAY
 	Onchain {
