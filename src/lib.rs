@@ -1013,15 +1013,19 @@ impl Node {
 			ChannelCryptoType::P2wsh | ChannelCryptoType::P2tr => {
 				crate::pq::ChannelCryptoPolicy::ClassicalOnly
 			},
-			ChannelCryptoType::P2mrHybrid => crate::pq::ChannelCryptoPolicy::PqHybridOnly,
-			ChannelCryptoType::P2mrShrincs => crate::pq::ChannelCryptoPolicy::PqPreferred {
-				allow_pure_shrincs: true,
-				allow_classical_fallback: false,
+			ChannelCryptoType::P2mrHashstoneTree => {
+				crate::pq::ChannelCryptoPolicy::HashstonePreferred {
+					preferred: lightning::types::features::ChannelCryptoType::P2mrHashstoneTree,
+					allow_fallback_tiers: true,
+					allow_classical_fallback: false,
+				}
 			},
-			other => crate::pq::ChannelCryptoPolicy::HashstonePreferred {
-				preferred: other.to_ldk(),
-				allow_fallback_tiers: true,
-				allow_classical_fallback: false,
+			ChannelCryptoType::P2mrP521Tree => {
+				crate::pq::ChannelCryptoPolicy::HashstonePreferred {
+					preferred: lightning::types::features::ChannelCryptoType::P2mrP521Tree,
+					allow_fallback_tiers: false,
+					allow_classical_fallback: false,
+				}
 			},
 		});
 		let channel_id = {

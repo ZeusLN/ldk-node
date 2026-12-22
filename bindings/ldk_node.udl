@@ -746,14 +746,8 @@ dictionary OutPoint {
 enum ChannelCryptoType {
 	"P2wsh",
 	"P2tr",
-	"P2mrHybrid",
-	"P2mrMusig2",
-	"P2mrShrincs",
-	"P2mrTripleBagged",
-	"P2mrP521Shrincs",
-	"P2mrEccP521",
-	"P2mrP521",
 	"P2mrHashstoneTree",
+	"P2mrP521Tree",
 };
 
 enum PqChannelLifecyclePhase {

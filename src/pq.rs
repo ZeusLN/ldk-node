@@ -123,12 +123,7 @@ pub fn channel_needs_shrincs_rotation(
 ) -> bool {
 	let uses_shrincs = matches!(
 		crypto_type,
-		crate::ChannelCryptoType::P2mrHybrid
-			| crate::ChannelCryptoType::P2mrMusig2
-			| crate::ChannelCryptoType::P2mrShrincs
-			| crate::ChannelCryptoType::P2mrTripleBagged
-			| crate::ChannelCryptoType::P2mrP521Shrincs
-			| crate::ChannelCryptoType::P2mrHashstoneTree
+		crate::ChannelCryptoType::P2mrHashstoneTree | crate::ChannelCryptoType::P2mrP521Tree
 	);
 	if !uses_shrincs {
 		return false;
@@ -398,8 +393,8 @@ mod tests {
 
 	fn pq_init() -> InitFeatures {
 		let mut f = InitFeatures::empty();
-		f.set_p2mr_hashcover_hybrid_optional();
-		f.set_p2mr_hashcover_shrincs_optional();
+		f.set_p2mr_hashstone_tree_optional();
+		f.set_p2mr_p521_tree_optional();
 		f.set_anchor_zero_fee_commitments_optional();
 		f
 	}
@@ -415,7 +410,7 @@ mod tests {
 
 		let signer_a = InMemoryPqChannelSigner::new_with_depth(
 			[0x31; 32],
-			PqChannelMode::Hybrid,
+			PqChannelMode::HashstoneTree,
 			3,
 			0,
 			store_a.clone(),
@@ -423,7 +418,7 @@ mod tests {
 		.unwrap();
 		let signer_b = InMemoryPqChannelSigner::new_with_depth(
 			[0x32; 32],
-			PqChannelMode::Hybrid,
+			PqChannelMode::HashstoneTree,
 			3,
 			0,
 			store_b.clone(),
@@ -436,19 +431,23 @@ mod tests {
 		let init = pq_init();
 		let (mut alice, open) = PqChannelState::new_outbound(
 			ChannelId([0xcc; 32]),
-			ChannelCryptoPolicy::PqHybridOnly,
+			ChannelCryptoPolicy::HashstonePreferred {
+				preferred: LdkCryptoType::P2mrHashstoneTree,
+				allow_fallback_tiers: true,
+				allow_classical_fallback: false,
+			},
 			&init,
 			&init,
 			500_000,
 			50_000_000,
 			546,
 			144,
-			44,
+			60,
 			signer_a,
 		)
 		.unwrap();
 		let (mut bob, accept) =
-			PqChannelState::accept_inbound(&open, 546, 144, 44, signer_b).unwrap();
+			PqChannelState::accept_inbound(&open, 546, 144, 60, signer_b).unwrap();
 		alice.receive_accept(&accept).unwrap();
 
 		let outpoint = OutPoint { txid: bitcoin::Txid::from_slice(&[0x44; 32]).unwrap(), vout: 0 };
@@ -460,7 +459,7 @@ mod tests {
 		alice.receive_channel_ready(&rb).unwrap();
 		bob.receive_channel_ready(&ra).unwrap();
 
-		assert_eq!(alice.channel_crypto_type(), LdkCryptoType::P2mrHybrid);
+		assert_eq!(alice.channel_crypto_type(), LdkCryptoType::P2mrHashstoneTree);
 		assert_eq!(alice.shrincs_funding_remaining(), Some(7));
 
 		// Perform an HTLC update + revocation and verify counter persisted across reopen.
@@ -481,11 +480,11 @@ mod tests {
 		);
 
 		// Restoring the same seed on a new device without local shrincs_state falls back
-		// cleanly to stateless (remaining == None, allocates None -> 5,777 B signature).
+		// cleanly to stateless (remaining == None, emergency leaf produces 5,777 B signature).
 		let restored_store = open_local_shrincs_counter_store(&dir_restore).unwrap();
 		let restored_signer = InMemoryPqChannelSigner::new_with_depth(
 			[0x31; 32],
-			PqChannelMode::Hybrid,
+			PqChannelMode::HashstoneTree,
 			3,
 			0,
 			restored_store,
@@ -493,39 +492,41 @@ mod tests {
 		.unwrap();
 		assert_eq!(restored_signer.funding_remaining(), None);
 		let stateless_sig = restored_signer
-			.sign_p2mr_input(PqRole::Funding, &[0xaa; 32], &[0xab; 32], &[0xbb; 32], false)
+			.sign_p2mr_emergency_input(
+				PqRole::Funding,
+				&[0xaa; 32],
+				&[0xab; 32],
+				&[0xbb; 32],
+				false,
+			)
 			.unwrap();
 		assert!(stateless_sig.is_stateless());
 
-		// Also exercise Hashstone triple-bagged (secp256k1 + P-521 + SHRINCS) and stateless
-		// HashstoneTree normal path against the local FileStateStore.
-		let triple_signer = InMemoryPqChannelSigner::new_with_depth(
-			[0x33; 32],
-			PqChannelMode::TripleBagged,
+		// Also exercise Tier 2 (P521Tree) against the local FileStateStore.
+		let p521_signer = InMemoryPqChannelSigner::new_with_depth(
+			[0x34; 32],
+			PqChannelMode::P521Tree,
 			2,
 			0,
 			store_a.clone(),
 		)
 		.unwrap();
-		store_a.register_fresh_channel_keys(triple_signer.pubkeys()).unwrap();
-		let triple_sig = triple_signer
+		store_a.register_fresh_channel_keys(p521_signer.pubkeys()).unwrap();
+		let p521_fast = p521_signer
 			.sign_p2mr_input(PqRole::Funding, &[0x11; 32], &[0x22; 32], &[0x33; 32], false)
 			.unwrap();
-		assert!(!triple_sig.is_stateless());
-		assert_eq!(triple_signer.funding_remaining(), Some(3));
-
-		let tree_signer = InMemoryPqChannelSigner::new_with_depth(
-			[0x34; 32],
-			PqChannelMode::HashstoneTree,
-			2,
-			0,
-			store_a,
-		)
-		.unwrap();
-		let tree_sig = tree_signer
-			.sign_p2mr_input(PqRole::Funding, &[0x11; 32], &[0x22; 32], &[0x33; 32], false)
+		assert!(p521_fast.is_stateless());
+		let p521_emerg = p521_signer
+			.sign_p2mr_emergency_input(
+				PqRole::Funding,
+				&[0x11; 32],
+				&[0x22; 32],
+				&[0x33; 32],
+				false,
+			)
 			.unwrap();
-		assert!(tree_sig.is_stateless());
+		assert!(!p521_emerg.is_stateless());
+		assert_eq!(p521_signer.funding_remaining(), Some(3));
 
 		let _ = std::fs::remove_dir_all(&dir_a);
 		let _ = std::fs::remove_dir_all(&dir_b);
@@ -605,29 +606,29 @@ mod tests {
 		assert_ne!(g1.pubkey(), g_regtest.pubkey());
 		assert_eq!(g1.remaining_stateful(), None);
 
-		// Rotation helper checks SHRINCS-bearing modes vs stateless/classical modes.
+		// Rotation helper checks 2-leaf PQ modes vs classical modes.
 		assert!(!channel_needs_shrincs_rotation(
 			crate::ChannelCryptoType::P2wsh,
 			None,
 			DEFAULT_SHRINCS_ROTATION_THRESHOLD
 		));
 		assert!(!channel_needs_shrincs_rotation(
-			crate::ChannelCryptoType::P2mrEccP521,
+			crate::ChannelCryptoType::P2tr,
 			None,
 			DEFAULT_SHRINCS_ROTATION_THRESHOLD
 		));
 		assert!(channel_needs_shrincs_rotation(
-			crate::ChannelCryptoType::P2mrHybrid,
+			crate::ChannelCryptoType::P2mrHashstoneTree,
 			None,
 			DEFAULT_SHRINCS_ROTATION_THRESHOLD
 		));
 		assert!(channel_needs_shrincs_rotation(
-			crate::ChannelCryptoType::P2mrTripleBagged,
+			crate::ChannelCryptoType::P2mrP521Tree,
 			Some(16),
 			DEFAULT_SHRINCS_ROTATION_THRESHOLD
 		));
 		assert!(!channel_needs_shrincs_rotation(
-			crate::ChannelCryptoType::P2mrTripleBagged,
+			crate::ChannelCryptoType::P2mrHashstoneTree,
 			Some(200),
 			DEFAULT_SHRINCS_ROTATION_THRESHOLD
 		));
