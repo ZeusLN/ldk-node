@@ -1758,11 +1758,39 @@ impl Wallet {
 					}
 				}
 			} else {
-				for sub in &subs {
-					match sub.send_to_address(address, send_amount, fee_rate, None) {
-						Ok(txid) => return Ok(txid),
-						Err(Error::InsufficientFunds) => {},
-						Err(e) => return Err(e),
+				let is_sweep = matches!(
+					send_amount,
+					OnchainSendAmount::AllRetainingReserve { .. }
+						| OnchainSendAmount::AllDrainingReserve
+				);
+				if is_sweep {
+					// Fail fast before broadcasting if funds span multiple wallets/subwallets so
+					// a full sweep never silently drains only one subwallet and leaves funds behind.
+					let self_has_funds = self.read_balance_totals_self().0 > 0;
+					let funded_subs: Vec<&Arc<Wallet>> = subs
+						.iter()
+						.filter(|sub| sub.read_balance_totals_self().0 > 0)
+						.collect();
+					let total_funded_wallets =
+						funded_subs.len() + if self_has_funds { 1 } else { 0 };
+					if total_funded_wallets > 1 {
+						log_error!(
+							self.logger,
+							"Cannot sweep all funds in a single transaction across {} funded subwallets; sweep each subwallet explicitly with coin control.",
+							total_funded_wallets
+						);
+						return Err(Error::OnchainTxCreationFailed);
+					}
+					if let Some(only_sub) = funded_subs.first() {
+						return only_sub.send_to_address(address, send_amount, fee_rate, None);
+					}
+				} else {
+					for sub in &subs {
+						match sub.send_to_address(address, send_amount, fee_rate, None) {
+							Ok(txid) => return Ok(txid),
+							Err(Error::InsufficientFunds) => {},
+							Err(e) => return Err(e),
+						}
 					}
 				}
 			}
@@ -4056,5 +4084,93 @@ mod tests {
 			wallet.shrincs_key_state(),
 			Ok(Some(ShrincsKeyState::Stateful { next_counter: 1, remaining: 15 }))
 		);
+	}
+
+	#[tokio::test]
+	async fn p2mr_sweep_all_rejects_multi_subwallet_without_broadcasting() {
+		use crate::config::{P2mrDescriptorPolicy, P2mrSpendPath};
+
+		let mut parent = new_test_wallet();
+		let (sub1_raw, _, _) = new_p2mr_test_wallet_with_policy(
+			P2mrDescriptorPolicy::DoubleProtection,
+			true,
+			P2mrSpendPath::Ecc,
+			4,
+		);
+		let (sub2_raw, _, _) = new_p2mr_test_wallet_with_policy(
+			P2mrDescriptorPolicy::SingleProtection,
+			true,
+			P2mrSpendPath::Ecc,
+			4,
+		);
+		let sub1 = Arc::new(sub1_raw);
+		let sub2 = Arc::new(sub2_raw);
+		parent.set_p2mr_double_protection_subwallet(Arc::clone(&sub1));
+		parent.set_p2mr_lowest_fee_subwallet(Arc::clone(&sub2));
+
+		let coin1 = fund_wallet(&sub1, 90_000, 1);
+		let coin2 = fund_wallet(&sub2, 110_000, 2);
+		assert_eq!(parent.get_balances(0).unwrap(), (200_000, 200_000));
+
+		let external_wallet = new_test_wallet();
+		let dest = external_wallet.get_new_address().unwrap();
+		let fee_rate = Some(FeeRate::from_sat_per_kwu(253));
+
+		// 1. Sweeping across two funded P2MR subwallets MUST fail before broadcasting anything.
+		assert_eq!(
+			parent.send_to_address(&dest, OnchainSendAmount::AllDrainingReserve, fee_rate, None),
+			Err(Error::OnchainTxCreationFailed)
+		);
+		assert_eq!(
+			parent.send_to_address(
+				&dest,
+				OnchainSendAmount::AllRetainingReserve { cur_anchor_reserve_sats: 0 },
+				fee_rate,
+				None,
+			),
+			Err(Error::OnchainTxCreationFailed)
+		);
+		assert!(parent.broadcaster.get_broadcast_queue().await.try_recv().is_err());
+		assert!(sub1.broadcaster.get_broadcast_queue().await.try_recv().is_err());
+		assert!(sub2.broadcaster.get_broadcast_queue().await.try_recv().is_err());
+
+		// 2. Explicit coin-control sweep of sub1 succeeds and spends only coin1.
+		parent
+			.send_to_address(
+				&dest,
+				OnchainSendAmount::AllDrainingReserve,
+				fee_rate,
+				Some(vec![coin1]),
+			)
+			.unwrap();
+		let tx1 = sub1.broadcaster.get_broadcast_queue().await.try_recv().unwrap().remove(0);
+		assert_eq!(tx1.input.len(), 1);
+		assert_eq!(tx1.input[0].previous_output, coin1);
+		assert!(sub2.broadcaster.get_broadcast_queue().await.try_recv().is_err());
+
+		// Observe tx1 in sub1's wallet so sub1 is now empty and only sub2 holds funds.
+		sub1.inner.lock().unwrap().apply_unconfirmed_txs([(tx1, 1_000)]);
+		assert_eq!(parent.get_balances(0).unwrap(), (110_000, 110_000));
+
+		// 3. Once only sub2 remains funded, send_all without coin control sweeps sub2 cleanly.
+		parent
+			.send_to_address(&dest, OnchainSendAmount::AllDrainingReserve, fee_rate, None)
+			.unwrap();
+		let tx2 = sub2.broadcaster.get_broadcast_queue().await.try_recv().unwrap().remove(0);
+		assert_eq!(tx2.input.len(), 1);
+		assert_eq!(tx2.input[0].previous_output, coin2);
+		sub2.inner.lock().unwrap().apply_unconfirmed_txs([(tx2, 1_001)]);
+		assert_eq!(parent.get_balances(0).unwrap(), (0, 0));
+
+		// 4. Sweeping across classical SegWit primary wallet + a funded P2MR subwallet also fails
+		//    before broadcasting anything.
+		let _coin_segwit = fund_wallet(&parent, 80_000, 3);
+		let _coin_p2mr = fund_wallet(&sub1, 70_000, 4);
+		assert_eq!(
+			parent.send_to_address(&dest, OnchainSendAmount::AllDrainingReserve, fee_rate, None),
+			Err(Error::OnchainTxCreationFailed)
+		);
+		assert!(parent.broadcaster.get_broadcast_queue().await.try_recv().is_err());
+		assert!(sub1.broadcaster.get_broadcast_queue().await.try_recv().is_err());
 	}
 }
