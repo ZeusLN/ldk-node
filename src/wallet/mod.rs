@@ -3693,12 +3693,12 @@ mod tests {
 		let prevouts = prevouts_for_tx(&wallet, &tx);
 		let spend =
 			verify_p2mr_input(&tx, 0, &prevouts).expect("double-bagged hybrid spend verifies");
-		// Single-leaf control block is 1 byte (0xc1, depth 0), and witness has 4 items:
+		// Single-leaf control block is 1 byte (0xc3, leaf version 0xc2 | 1, depth 0), and witness has 4 items:
 		// [shrincs_sig, ecc_sig, leaf_script, control_block].
 		let witness_items: Vec<&[u8]> = tx.input[0].witness.iter().collect();
 		assert_eq!(witness_items.len(), 4);
 		assert_eq!(witness_items[1].len(), 64); // BIP 340 Schnorr signature
-		assert_eq!(witness_items[3], &[0xc1]); // single-leaf P2MR control block (no sibling leaves)
+		assert_eq!(witness_items[3], &[0xc3]); // single-leaf 0xc2 P2MR control block (no sibling leaves)
 		assert_eq!(spend.shrincs_signatures.len(), 1);
 		assert_eq!(spend.shrincs_signatures[0].0, shrincs_pk);
 		assert_eq!(counter_of(structure, spend.shrincs_signatures[0].1), Some(0));
@@ -3735,7 +3735,7 @@ mod tests {
 		assert_eq!(witness_r.len(), 4);
 		assert_eq!(witness_r[0].len(), STATELESS_SIGNATURE_SIZE);
 		assert_eq!(witness_r[1].len(), 64);
-		assert_eq!(witness_r[3], &[0xc1]);
+		assert_eq!(witness_r[3], &[0xc3]);
 		assert_eq!(spend_r.shrincs_signatures.len(), 1);
 		assert_eq!(spend_r.shrincs_signatures[0].0, restored_pk);
 		assert_eq!(spend_r.shrincs_signatures[0].1, SignatureKind::Stateless);
@@ -3747,8 +3747,8 @@ mod tests {
 		use bdk_wallet::p2mr::{verify_p2mr_input, P521_DRAFT, P521_SIGNATURE_SIZE};
 		use bdk_wallet::shrincs::counter_of;
 
-		// Default build enables p521-draft4 (132-byte signatures).
-		assert_eq!(P521_DRAFT, if cfg!(feature = "p521-draft4") { 4 } else { 6 });
+		// Hashstone BIP (bip-p521-schnorr) locks P-521 to libp521/v4 (132-byte signatures).
+		assert_eq!(P521_DRAFT, 4);
 
 		let (wallet, shrincs_pk, structure) = new_p2mr_test_wallet_with_policy(
 			P2mrDescriptorPolicy::HashstoneThreeLeaf,
@@ -3872,12 +3872,12 @@ mod tests {
 		assert_eq!(spend.shrincs_signatures[0].0, shrincs_pk);
 		assert_eq!(counter_of(structure, spend.shrincs_signatures[0].1), Some(0));
 
-		// Single-leaf 3-of-3 witness: [shrincs_sig, p521_sig, secp_sig, script, 0xc1].
+		// Single-leaf 3-of-3 witness: [shrincs_sig, p521_sig, secp_sig, script, 0xc3].
 		let witness: Vec<&[u8]> = tx.input[0].witness.iter().collect();
 		assert_eq!(witness.len(), 5);
 		assert_eq!(witness[1].len(), P521_SIGNATURE_SIZE);
 		assert_eq!(witness[2].len(), 64);
-		assert_eq!(witness[4], &[0xc1]);
+		assert_eq!(witness[4], &[0xc3]);
 		assert_eq!(
 			wallet.shrincs_key_state(),
 			Ok(Some(ShrincsKeyState::Stateful { next_counter: 1, remaining: 15 }))

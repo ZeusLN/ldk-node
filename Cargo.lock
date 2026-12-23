@@ -373,15 +373,7 @@ dependencies = [
 [[package]]
 name = "bdk_shrincs"
 version = "0.1.0"
-source = "git+https://github.com/ZeusLN/bdk-hashstone?rev=80286aa8d9a78ac35321d2a8d56443b12c337643#80286aa8d9a78ac35321d2a8d56443b12c337643"
-dependencies = [
- "bitcoin_hashes",
-]
-
-[[package]]
-name = "bdk_shrincs"
-version = "0.1.0"
-source = "git+https://github.com/ZeusLN/bdk-hashstone?rev=b20a8b2da10408a5c3888c7697bda1843d6f7e8b#b20a8b2da10408a5c3888c7697bda1843d6f7e8b"
+source = "git+https://github.com/ZeusLN/bdk-hashstone?rev=4d8946acd12363f7efb778c81a5b775d859bbb5c#4d8946acd12363f7efb778c81a5b775d859bbb5c"
 dependencies = [
  "bitcoin_hashes",
 ]
@@ -416,10 +408,10 @@ dependencies = [
 [[package]]
 name = "bdk_wallet"
 version = "4.0.0-alpha.0"
-source = "git+https://github.com/ZeusLN/bdk-hashstone?rev=b20a8b2da10408a5c3888c7697bda1843d6f7e8b#b20a8b2da10408a5c3888c7697bda1843d6f7e8b"
+source = "git+https://github.com/ZeusLN/bdk-hashstone?rev=4d8946acd12363f7efb778c81a5b775d859bbb5c#4d8946acd12363f7efb778c81a5b775d859bbb5c"
 dependencies = [
  "bdk_chain",
- "bdk_shrincs 0.1.0 (git+https://github.com/ZeusLN/bdk-hashstone?rev=b20a8b2da10408a5c3888c7697bda1843d6f7e8b)",
+ "bdk_shrincs",
  "bdk_tx",
  "bitcoin",
  "miniscript",
@@ -2352,9 +2344,9 @@ dependencies = [
 [[package]]
 name = "lightning"
 version = "0.3.0-rc5"
-source = "git+https://github.com/ZeusLN/rust-lightning?rev=af4b887c3c02565014edfedcf0881c6ee7e8649f#af4b887c3c02565014edfedcf0881c6ee7e8649f"
+source = "git+https://github.com/ZeusLN/rust-lightning?rev=5706ccf7caf8525ef31db09b7ab741822d72eb0a#5706ccf7caf8525ef31db09b7ab741822d72eb0a"
 dependencies = [
- "bdk_shrincs 0.1.0 (git+https://github.com/ZeusLN/bdk-hashstone?rev=80286aa8d9a78ac35321d2a8d56443b12c337643)",
+ "bdk_shrincs",
  "bech32",
  "bitcoin",
  "chacha20-poly1305 0.3.0",
@@ -2367,7 +2359,7 @@ dependencies = [
  "lightning-types 0.4.0-rc5",
  "p521",
  "p521-bitcoin",
- "possiblyrandom 0.2.0 (git+https://github.com/ZeusLN/rust-lightning?rev=af4b887c3c02565014edfedcf0881c6ee7e8649f)",
+ "possiblyrandom 0.2.0 (git+https://github.com/ZeusLN/rust-lightning?rev=5706ccf7caf8525ef31db09b7ab741822d72eb0a)",
  "regex",
  "sha3 0.10.9",
 ]
@@ -2388,7 +2380,7 @@ dependencies = [
 [[package]]
 name = "lightning-background-processor"
 version = "0.3.0-rc5"
-source = "git+https://github.com/ZeusLN/rust-lightning?rev=af4b887c3c02565014edfedcf0881c6ee7e8649f#af4b887c3c02565014edfedcf0881c6ee7e8649f"
+source = "git+https://github.com/ZeusLN/rust-lightning?rev=5706ccf7caf8525ef31db09b7ab741822d72eb0a#5706ccf7caf8525ef31db09b7ab741822d72eb0a"
 dependencies = [
  "bitcoin",
  "bitcoin-io",
@@ -2396,7 +2388,7 @@ dependencies = [
  "lightning 0.3.0-rc5",
  "lightning-liquidity 0.3.0-rc5",
  "lightning-rapid-gossip-sync 0.3.0-rc5",
- "possiblyrandom 0.2.0 (git+https://github.com/ZeusLN/rust-lightning?rev=af4b887c3c02565014edfedcf0881c6ee7e8649f)",
+ "possiblyrandom 0.2.0 (git+https://github.com/ZeusLN/rust-lightning?rev=5706ccf7caf8525ef31db09b7ab741822d72eb0a)",
 ]
 
 [[package]]
@@ -2415,7 +2407,7 @@ dependencies = [
 [[package]]
 name = "lightning-block-sync"
 version = "0.3.0-rc5"
-source = "git+https://github.com/ZeusLN/rust-lightning?rev=af4b887c3c02565014edfedcf0881c6ee7e8649f#af4b887c3c02565014edfedcf0881c6ee7e8649f"
+source = "git+https://github.com/ZeusLN/rust-lightning?rev=5706ccf7caf8525ef31db09b7ab741822d72eb0a#5706ccf7caf8525ef31db09b7ab741822d72eb0a"
 dependencies = [
  "bitcoin",
  "bitreq",
@@ -2439,7 +2431,7 @@ dependencies = [
 [[package]]
 name = "lightning-invoice"
 version = "0.35.0-rc5"
-source = "git+https://github.com/ZeusLN/rust-lightning?rev=af4b887c3c02565014edfedcf0881c6ee7e8649f#af4b887c3c02565014edfedcf0881c6ee7e8649f"
+source = "git+https://github.com/ZeusLN/rust-lightning?rev=5706ccf7caf8525ef31db09b7ab741822d72eb0a#5706ccf7caf8525ef31db09b7ab741822d72eb0a"
 dependencies = [
  "bech32",
  "bitcoin",
@@ -2465,7 +2457,7 @@ dependencies = [
 [[package]]
 name = "lightning-liquidity"
 version = "0.3.0-rc5"
-source = "git+https://github.com/ZeusLN/rust-lightning?rev=af4b887c3c02565014edfedcf0881c6ee7e8649f#af4b887c3c02565014edfedcf0881c6ee7e8649f"
+source = "git+https://github.com/ZeusLN/rust-lightning?rev=5706ccf7caf8525ef31db09b7ab741822d72eb0a#5706ccf7caf8525ef31db09b7ab741822d72eb0a"
 dependencies = [
  "bitcoin",
  "bitreq",
@@ -2492,7 +2484,7 @@ dependencies = [
 [[package]]
 name = "lightning-macros"
 version = "0.2.2+git"
-source = "git+https://github.com/ZeusLN/rust-lightning?rev=af4b887c3c02565014edfedcf0881c6ee7e8649f#af4b887c3c02565014edfedcf0881c6ee7e8649f"
+source = "git+https://github.com/ZeusLN/rust-lightning?rev=5706ccf7caf8525ef31db09b7ab741822d72eb0a#5706ccf7caf8525ef31db09b7ab741822d72eb0a"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2513,7 +2505,7 @@ dependencies = [
 [[package]]
 name = "lightning-net-tokio"
 version = "0.3.0-rc5"
-source = "git+https://github.com/ZeusLN/rust-lightning?rev=af4b887c3c02565014edfedcf0881c6ee7e8649f#af4b887c3c02565014edfedcf0881c6ee7e8649f"
+source = "git+https://github.com/ZeusLN/rust-lightning?rev=5706ccf7caf8525ef31db09b7ab741822d72eb0a#5706ccf7caf8525ef31db09b7ab741822d72eb0a"
 dependencies = [
  "bitcoin",
  "lightning 0.3.0-rc5",
@@ -2534,7 +2526,7 @@ dependencies = [
 [[package]]
 name = "lightning-persister"
 version = "0.3.0-rc5"
-source = "git+https://github.com/ZeusLN/rust-lightning?rev=af4b887c3c02565014edfedcf0881c6ee7e8649f#af4b887c3c02565014edfedcf0881c6ee7e8649f"
+source = "git+https://github.com/ZeusLN/rust-lightning?rev=5706ccf7caf8525ef31db09b7ab741822d72eb0a#5706ccf7caf8525ef31db09b7ab741822d72eb0a"
 dependencies = [
  "bitcoin",
  "lightning 0.3.0-rc5",
@@ -2557,7 +2549,7 @@ dependencies = [
 [[package]]
 name = "lightning-rapid-gossip-sync"
 version = "0.3.0-rc5"
-source = "git+https://github.com/ZeusLN/rust-lightning?rev=af4b887c3c02565014edfedcf0881c6ee7e8649f#af4b887c3c02565014edfedcf0881c6ee7e8649f"
+source = "git+https://github.com/ZeusLN/rust-lightning?rev=5706ccf7caf8525ef31db09b7ab741822d72eb0a#5706ccf7caf8525ef31db09b7ab741822d72eb0a"
 dependencies = [
  "bitcoin",
  "bitcoin-io",
@@ -2582,7 +2574,7 @@ dependencies = [
 [[package]]
 name = "lightning-transaction-sync"
 version = "0.3.0-rc5"
-source = "git+https://github.com/ZeusLN/rust-lightning?rev=af4b887c3c02565014edfedcf0881c6ee7e8649f#af4b887c3c02565014edfedcf0881c6ee7e8649f"
+source = "git+https://github.com/ZeusLN/rust-lightning?rev=5706ccf7caf8525ef31db09b7ab741822d72eb0a#5706ccf7caf8525ef31db09b7ab741822d72eb0a"
 dependencies = [
  "bitcoin",
  "electrum-client 0.25.2",
@@ -2604,7 +2596,7 @@ dependencies = [
 [[package]]
 name = "lightning-types"
 version = "0.4.0-rc5"
-source = "git+https://github.com/ZeusLN/rust-lightning?rev=af4b887c3c02565014edfedcf0881c6ee7e8649f#af4b887c3c02565014edfedcf0881c6ee7e8649f"
+source = "git+https://github.com/ZeusLN/rust-lightning?rev=5706ccf7caf8525ef31db09b7ab741822d72eb0a#5706ccf7caf8525ef31db09b7ab741822d72eb0a"
 dependencies = [
  "bitcoin",
 ]
@@ -2741,7 +2733,7 @@ checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 [[package]]
 name = "miniscript"
 version = "12.3.8"
-source = "git+https://github.com/ZeusLN/bdk-hashstone?rev=44ef889c056756ba33de39ffda7307c3f4876b14#44ef889c056756ba33de39ffda7307c3f4876b14"
+source = "git+https://github.com/ZeusLN/bdk-hashstone?rev=4686cd7d24af4680753ccf55932dc7a3b58cf461#4686cd7d24af4680753ccf55932dc7a3b58cf461"
 dependencies = [
  "bech32",
  "bitcoin",
@@ -3068,7 +3060,7 @@ dependencies = [
 [[package]]
 name = "possiblyrandom"
 version = "0.2.0"
-source = "git+https://github.com/ZeusLN/rust-lightning?rev=af4b887c3c02565014edfedcf0881c6ee7e8649f#af4b887c3c02565014edfedcf0881c6ee7e8649f"
+source = "git+https://github.com/ZeusLN/rust-lightning?rev=5706ccf7caf8525ef31db09b7ab741822d72eb0a#5706ccf7caf8525ef31db09b7ab741822d72eb0a"
 dependencies = [
  "getrandom 0.2.17",
 ]
