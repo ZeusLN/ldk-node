@@ -43,17 +43,17 @@ p521-hd-draft4 = ["bdk_wallet/p521-hd-draft4"]
 #lightning-liquidity = { version = "0.2.0", features = ["std"] }
 #lightning-macros = { version = "0.2.0" }
 
-lightning = { git = "https://github.com/ZeusLN/rust-lightning", rev = "767483f6a8e190d5a1d43a07e497b5db6325665f", features = ["std", "pq_channels", "pq_p2p"] }
-lightning-types = { git = "https://github.com/ZeusLN/rust-lightning", rev = "767483f6a8e190d5a1d43a07e497b5db6325665f" }
-lightning-invoice = { git = "https://github.com/ZeusLN/rust-lightning", rev = "767483f6a8e190d5a1d43a07e497b5db6325665f", features = ["std"] }
-lightning-net-tokio = { git = "https://github.com/ZeusLN/rust-lightning", rev = "767483f6a8e190d5a1d43a07e497b5db6325665f", features = ["pq_p2p"] }
-lightning-persister = { git = "https://github.com/ZeusLN/rust-lightning", rev = "767483f6a8e190d5a1d43a07e497b5db6325665f", features = ["tokio"] }
-lightning-background-processor = { git = "https://github.com/ZeusLN/rust-lightning", rev = "767483f6a8e190d5a1d43a07e497b5db6325665f" }
-lightning-rapid-gossip-sync = { git = "https://github.com/ZeusLN/rust-lightning", rev = "767483f6a8e190d5a1d43a07e497b5db6325665f" }
-lightning-block-sync = { git = "https://github.com/ZeusLN/rust-lightning", rev = "767483f6a8e190d5a1d43a07e497b5db6325665f", features = ["rest-client", "rpc-client", "tokio"] }
-lightning-transaction-sync = { git = "https://github.com/ZeusLN/rust-lightning", rev = "767483f6a8e190d5a1d43a07e497b5db6325665f", features = ["esplora-async-https", "time", "electrum-rustls-ring", "allow_electrum_sync"] }
-lightning-liquidity = { git = "https://github.com/ZeusLN/rust-lightning", rev = "767483f6a8e190d5a1d43a07e497b5db6325665f", features = ["std"] }
-lightning-macros = { git = "https://github.com/ZeusLN/rust-lightning", rev = "767483f6a8e190d5a1d43a07e497b5db6325665f" }
+lightning = { git = "https://github.com/ZeusLN/rust-lightning", rev = "af4b887c3c02565014edfedcf0881c6ee7e8649f", features = ["std", "pq_channels", "pq_p2p"] }
+lightning-types = { git = "https://github.com/ZeusLN/rust-lightning", rev = "af4b887c3c02565014edfedcf0881c6ee7e8649f" }
+lightning-invoice = { git = "https://github.com/ZeusLN/rust-lightning", rev = "af4b887c3c02565014edfedcf0881c6ee7e8649f", features = ["std"] }
+lightning-net-tokio = { git = "https://github.com/ZeusLN/rust-lightning", rev = "af4b887c3c02565014edfedcf0881c6ee7e8649f", features = ["pq_p2p"] }
+lightning-persister = { git = "https://github.com/ZeusLN/rust-lightning", rev = "af4b887c3c02565014edfedcf0881c6ee7e8649f", features = ["tokio"] }
+lightning-background-processor = { git = "https://github.com/ZeusLN/rust-lightning", rev = "af4b887c3c02565014edfedcf0881c6ee7e8649f" }
+lightning-rapid-gossip-sync = { git = "https://github.com/ZeusLN/rust-lightning", rev = "af4b887c3c02565014edfedcf0881c6ee7e8649f" }
+lightning-block-sync = { git = "https://github.com/ZeusLN/rust-lightning", rev = "af4b887c3c02565014edfedcf0881c6ee7e8649f", features = ["rest-client", "rpc-client", "tokio"] }
+lightning-transaction-sync = { git = "https://github.com/ZeusLN/rust-lightning", rev = "af4b887c3c02565014edfedcf0881c6ee7e8649f", features = ["esplora-async-https", "time", "electrum-rustls-ring", "allow_electrum_sync"] }
+lightning-liquidity = { git = "https://github.com/ZeusLN/rust-lightning", rev = "af4b887c3c02565014edfedcf0881c6ee7e8649f", features = ["std"] }
+lightning-macros = { git = "https://github.com/ZeusLN/rust-lightning", rev = "af4b887c3c02565014edfedcf0881c6ee7e8649f" }
 
 bdk_chain = { version = "0.23.0", default-features = false, features = ["std"] }
 bdk_esplora = { version = "0.22.0", default-features = false, features = ["async-https-rustls", "tokio"]}
@@ -87,7 +87,7 @@ prost = { version = "0.11.6", default-features = false}
 winapi = { version = "0.3", features = ["winbase"] }
 
 [dev-dependencies]
-lightning = { git = "https://github.com/ZeusLN/rust-lightning", rev = "767483f6a8e190d5a1d43a07e497b5db6325665f", features = ["std", "pq_channels", "pq_p2p", "_test_utils"] }
+lightning = { git = "https://github.com/ZeusLN/rust-lightning", rev = "af4b887c3c02565014edfedcf0881c6ee7e8649f", features = ["std", "pq_channels", "pq_p2p", "_test_utils"] }
 proptest = "1.0.0"
 regex = "1.5.6"
 criterion = { version = "0.7.0", features = ["async_tokio"] }

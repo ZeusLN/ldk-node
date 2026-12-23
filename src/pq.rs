@@ -68,6 +68,52 @@ pub use lightning_types::features::{ChannelCryptoPolicy, PqNegotiationError};
 const MLKEM768_NODE_KEY_DOMAIN: &[u8] = b"ldk-node/pq-p2p/mlkem768-v1";
 const SHRINCS_GOSSIP_NODE_KEY_DOMAIN: &[u8] = b"ldk-node/pq-gossip/shrincs-v1";
 
+/// BIP 431 TRUC (v3) child transaction weight limit in weight units (1,000 vB).
+pub const TRUC_MAX_CHILD_WEIGHT_WU: u64 = 4_000;
+
+/// Maximum SHRINCS signature byte length that fits a 1-input + P2A + change TRUC v3
+/// anchor-bump child transaction within BIP 431's 4,000 WU limit.
+///
+/// Compact stateful SHRINCS signatures (~660 to 854 B) fit comfortably; stateless
+/// (`5,777 B`) signatures produce ~6,000 to 6,600 WU children and fail BIP 431 relay.
+pub const TRUC_P2A_MAX_SHRINCS_SIG_BYTES: usize = 3_370;
+
+/// Returns `true` if a SHRINCS signature of `sig_len_bytes` fits inside a BIP 431 TRUC v3
+/// P2A anchor-bump child transaction (`<= 3,370 B`).
+pub const fn shrincs_sig_fits_truc_p2a_child(sig_len_bytes: usize) -> bool {
+	sig_len_bytes <= TRUC_P2A_MAX_SHRINCS_SIG_BYTES
+}
+
+/// Evaluates whether a wallet with the given [`crate::config::P2mrSpendPath`] and
+/// [`crate::config::ShrincsKeyState`] can build a relay-valid BIP 431 TRUC v3 P2A
+/// anchor-bump child transaction.
+///
+/// Returns `Err` when the active spend path requires SHRINCS (`Shrincs` or `Hybrid`) and the
+/// wallet has no remaining stateful SHRINCS signatures (post-restore `Stateless` or exhausted
+/// `remaining == 0`), because a `5,777 B` stateless SHRINCS input exceeds BIP 431's 4,000 WU
+/// child limit.
+pub fn check_truc_p2a_anchor_bump_capability(
+	spend_path: Option<crate::config::P2mrSpendPath>,
+	key_state: Option<crate::config::ShrincsKeyState>,
+) -> Result<(), &'static str> {
+	use crate::config::{P2mrSpendPath, ShrincsKeyState};
+	let requires_shrincs =
+		matches!(spend_path, Some(P2mrSpendPath::Shrincs) | Some(P2mrSpendPath::Hybrid));
+	if !requires_shrincs {
+		return Ok(());
+	}
+	match key_state {
+		Some(ShrincsKeyState::Stateful { remaining, .. }) if remaining > 0 => Ok(()),
+		Some(ShrincsKeyState::Exhausted) | Some(ShrincsKeyState::Stateful { .. }) => Err(
+			"P2MR wallet SHRINCS stateful counter is exhausted; stateless 5,777 B signatures exceed BIP 431's 4,000 WU TRUC P2A child limit. Sweep to a fresh stateful P2MR address or switch to an ECC spend path before opening a TRUC PQ channel.",
+		),
+		Some(ShrincsKeyState::Stateless) => Err(
+			"Restored P2MR wallet is in stateless-only SHRINCS mode; stateless 5,777 B signatures exceed BIP 431's 4,000 WU TRUC P2A child limit. Fund a fresh stateful P2MR fee-reserve UTXO or use an ECC spend path before opening a TRUC PQ channel.",
+		),
+		None => Ok(()),
+	}
+}
+
 /// Stateless-only [`ShrincsCounterStore`] that always selects stateless SLH-DSA signing.
 ///
 /// Used by default for low-frequency gossip announcements so node restores and restarts can
@@ -632,5 +678,68 @@ mod tests {
 			Some(200),
 			DEFAULT_SHRINCS_ROTATION_THRESHOLD
 		));
+	}
+
+	#[test]
+	fn truc_p2a_anchor_bump_guard_rejects_stateless_shrincs_only_wallets() {
+		use crate::config::{P2mrSpendPath, ShrincsKeyState};
+
+		// Signature length boundary check (stateful fits, stateless 5,777 B does not).
+		assert!(shrincs_sig_fits_truc_p2a_child(660));
+		assert!(shrincs_sig_fits_truc_p2a_child(854));
+		assert!(shrincs_sig_fits_truc_p2a_child(TRUC_P2A_MAX_SHRINCS_SIG_BYTES));
+		assert!(!shrincs_sig_fits_truc_p2a_child(TRUC_P2A_MAX_SHRINCS_SIG_BYTES + 1));
+		assert!(!shrincs_sig_fits_truc_p2a_child(5_777));
+
+		// Classical wallet or ECC / P-521 spend path can always CPFP-bump a P2A anchor.
+		assert!(check_truc_p2a_anchor_bump_capability(None, None).is_ok());
+		assert!(check_truc_p2a_anchor_bump_capability(
+			Some(P2mrSpendPath::Ecc),
+			Some(ShrincsKeyState::Stateless),
+		)
+		.is_ok());
+		assert!(check_truc_p2a_anchor_bump_capability(
+			Some(P2mrSpendPath::P521),
+			Some(ShrincsKeyState::Stateless),
+		)
+		.is_ok());
+
+		// Stateful SHRINCS / Hybrid wallet with remaining capacity fits inside 4,000 WU.
+		let stateful_ok = Some(ShrincsKeyState::Stateful { next_counter: 2, remaining: 14 });
+		assert!(
+			check_truc_p2a_anchor_bump_capability(Some(P2mrSpendPath::Shrincs), stateful_ok).is_ok()
+		);
+		assert!(
+			check_truc_p2a_anchor_bump_capability(Some(P2mrSpendPath::Hybrid), stateful_ok).is_ok()
+		);
+
+		// Restored stateless-only or exhausted SHRINCS / Hybrid wallet MUST be blocked.
+		assert!(check_truc_p2a_anchor_bump_capability(
+			Some(P2mrSpendPath::Shrincs),
+			Some(ShrincsKeyState::Stateless),
+		)
+		.is_err());
+		assert!(check_truc_p2a_anchor_bump_capability(
+			Some(P2mrSpendPath::Hybrid),
+			Some(ShrincsKeyState::Stateless),
+		)
+		.is_err());
+		let exhausted = Some(ShrincsKeyState::Stateful { next_counter: 16, remaining: 0 });
+		assert!(
+			check_truc_p2a_anchor_bump_capability(Some(P2mrSpendPath::Shrincs), exhausted).is_err()
+		);
+		assert!(
+			check_truc_p2a_anchor_bump_capability(Some(P2mrSpendPath::Hybrid), exhausted).is_err()
+		);
+		assert!(check_truc_p2a_anchor_bump_capability(
+			Some(P2mrSpendPath::Shrincs),
+			Some(ShrincsKeyState::Exhausted),
+		)
+		.is_err());
+		assert!(check_truc_p2a_anchor_bump_capability(
+			Some(P2mrSpendPath::Hybrid),
+			Some(ShrincsKeyState::Exhausted),
+		)
+		.is_err());
 	}
 }

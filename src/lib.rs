@@ -996,6 +996,15 @@ impl Node {
 			.unwrap_or_default()
 	}
 
+	/// Returns `true` if the on-chain wallet can build a relay-valid BIP 431 TRUC v3 P2A
+	/// anchor-bump child transaction (rejects post-restore stateless-only SHRINCS wallets
+	/// whose `5,777 B` signatures exceed BIP 431's 4,000 WU child limit).
+	pub fn can_bump_truc_p2a_anchors(&self) -> bool {
+		let key_state = self.wallet.shrincs_key_state().ok().flatten();
+		crate::pq::check_truc_p2a_anchor_bump_capability(self.wallet.p2mr_spend_path(), key_state)
+			.is_ok()
+	}
+
 	/// Initiates a live post-quantum P2MR channel open (`33001`) to an already connected peer.
 	///
 	/// Strictly gated to Signet (SHRINCSnet) and Regtest where `pq_channel_manager` is enabled.
@@ -1009,6 +1018,9 @@ impl Node {
 		let mgr = self.pq_channel_manager.as_ref().ok_or_else(|| Error::ChannelCreationFailed {
 			message: "PQ channels are not enabled on this network".to_string(),
 		})?;
+		let key_state = self.wallet.shrincs_key_state().ok().flatten();
+		crate::pq::check_truc_p2a_anchor_bump_capability(self.wallet.p2mr_spend_path(), key_state)
+			.map_err(|msg| Error::ChannelCreationFailed { message: msg.to_string() })?;
 		let policy_override = preferred_type.map(|ct| match ct {
 			ChannelCryptoType::P2wsh | ChannelCryptoType::P2tr => {
 				crate::pq::ChannelCryptoPolicy::ClassicalOnly
