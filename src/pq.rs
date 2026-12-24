@@ -45,19 +45,25 @@ pub use lightning::ln::pq_gossip::{
 	TLV_CHANNEL_UPDATE_SHRINCS_SIG,
 };
 pub use lightning::ln::pq_onion::{
-	construct_pq_onion_packet, create_pq_onion_failure, decrypt_pq_onion_failure,
-	obfuscate_pq_onion_failure, peel_pq_onion_hop, pq_onion_kem_combine, select_onion_mode,
-	OnionMode, PqOnionError, PqOnionHopSpec, PqOnionPacket, PqOnionPolicy, PqPeeledHop,
-	PQ_FAILURE_PACKET_LEN, PQ_ONION_MAX_HOPS, PQ_ONION_PACKET_LEN, PQ_ONION_ROUTING_INFO_SIZE,
-	PQ_ONION_VERSION, TLV_UPDATE_ADD_HTLC_PQ_ONION,
+	construct_pq_onion_packet, construct_pq_onion_packet_for_suite, create_pq_onion_failure,
+	decode_pq_onion_node_tlv, decrypt_pq_onion_failure, encode_pq_onion_node_tlv,
+	gen_replay_tag_from_shared_secret, obfuscate_pq_onion_failure, peel_pq_onion_hop,
+	peel_pq_onion_hop_with_size, pq_sphinx_split_key_combine, select_onion_mode, OnionMode,
+	PqOnionError, PqOnionHopSpec, PqOnionKeypair, PqOnionPacket, PqOnionPolicy, PqOnionSuite,
+	PqPeeledHop, DHKEM_P521_MLKEM768_CT_LEN, DHKEM_P521_MLKEM768_PK_LEN,
+	NODE_ANNOUNCEMENT_TLV_PQ_ONION_PK, PQ_FAILURE_PACKET_LEN, PQ_ONION_MAX_HOPS,
+	PQ_ONION_PACKET_LEN, PQ_ONION_ROUTING_INFO_SIZE, PQ_ONION_VERSION,
+	TLV_UPDATE_ADD_HTLC_PQ_ONION,
 };
 pub use lightning::ln::pq_transport::{
-	combine_hybrid_shared_secret, decode_mlkem768_node_tlv, detect_inbound_handshake_version,
-	encapsulate_mlkem768, encode_mlkem768_node_tlv, select_outbound_transport,
-	validate_mlkem768_ek, HandshakeVersion, PqPeerChannelEncryptor, PqTransportError,
-	PqTransportKeypair, PqTransportPolicy, HANDSHAKE_VERSION_CLASSICAL,
-	HANDSHAKE_VERSION_PQ_MLKEM768, MLKEM768_CT_LEN, MLKEM768_EK_LEN, MLKEM768_SS_LEN,
-	NODE_ANNOUNCEMENT_TLV_MLKEM768_PK, PQ_ACT_ONE_LEN, PQ_ACT_THREE_LEN, PQ_ACT_TWO_LEN,
+	decode_pq_transport_node_tlv, detect_inbound_handshake_version, encapsulate_hybrid_transport,
+	encapsulate_mlkem768, encode_pq_transport_node_tlv, select_outbound_transport,
+	transport_id_from_pubkey, validate_hybrid_transport_pk, validate_mlkem768_ek, HandshakeVersion,
+	PqPeerChannelEncryptor, PqTransportError, PqTransportKeypair, PqTransportPolicy,
+	HANDSHAKE_VERSION_CLASSICAL, HANDSHAKE_VERSION_PQ_MLKEM768, HYBRID_TRANSPORT_CT_LEN,
+	HYBRID_TRANSPORT_PK_LEN, MLKEM768_CT_LEN, MLKEM768_EK_LEN, MLKEM768_SS_LEN,
+	NODE_ANNOUNCEMENT_TLV_MLKEM768_PK, NODE_ANNOUNCEMENT_TLV_PQ_TRANSPORT_PK, PQ_ACT_FOUR_LEN,
+	PQ_ACT_ONE_LEN, PQ_ACT_THREE_LEN, PQ_ACT_TWO_LEN, TRANSPORT_ID_LEN,
 };
 pub use lightning::sign::pq::{
 	InMemoryPqChannelSigner, PqChannelSigner, PqRole, DEFAULT_MOBILE_FUNDING_DEPTH,
@@ -66,6 +72,7 @@ pub use lightning::sign::pq::{
 pub use lightning_types::features::{ChannelCryptoPolicy, PqNegotiationError};
 
 const MLKEM768_NODE_KEY_DOMAIN: &[u8] = b"ldk-node/pq-p2p/mlkem768-v1";
+const PQ_ONION_NODE_KEY_DOMAIN: &[u8] = b"ldk-node/pq-onion/dhkem-p521-mlkem768-v1";
 const SHRINCS_GOSSIP_NODE_KEY_DOMAIN: &[u8] = b"ldk-node/pq-gossip/shrincs-v1";
 
 /// BIP 431 TRUC (v3) child transaction weight limit in weight units (1,000 vB).
@@ -180,8 +187,8 @@ pub fn channel_needs_shrincs_rotation(
 	}
 }
 
-/// Deterministically derives a node's static FIPS 203 ML-KEM-768 keypair from the
-/// 64-byte node entropy seed and Bitcoin network, using domain-separated SHA-256.
+/// Deterministically derives a node's static `#3921` hybrid `ML-KEM-768 + P521packed` BOLT 8
+/// transport keypair from the 64-byte node entropy seed and Bitcoin network.
 pub fn derive_node_mlkem768_keypair(seed_bytes: &[u8; 64], network: Network) -> PqTransportKeypair {
 	let network_tag: &[u8] = match network {
 		Network::Bitcoin => b"bitcoin",
@@ -198,6 +205,26 @@ pub fn derive_node_mlkem768_keypair(seed_bytes: &[u8; 64], network: Network) -> 
 	engine.input(seed_bytes);
 	let derived_seed = Sha256::from_engine(engine).to_byte_array();
 	PqTransportKeypair::derive_from_seed(&derived_seed)
+}
+
+/// Deterministically derives a node's dedicated `#3473` `DHKEM-P521 + ML-KEM-768` PQ Sphinx onion
+/// keypair, strictly domain-separated from the BOLT 8 transport keypair (`#3921` ADR-004).
+pub fn derive_node_pq_onion_keypair(seed_bytes: &[u8; 64], network: Network) -> PqOnionKeypair {
+	let network_tag: &[u8] = match network {
+		Network::Bitcoin => b"bitcoin",
+		Network::Testnet => b"testnet",
+		Network::Testnet4 => b"testnet4",
+		Network::Signet => b"signet",
+		Network::Regtest => b"regtest",
+	};
+	let mut engine = Sha256::engine();
+	engine.input(PQ_ONION_NODE_KEY_DOMAIN);
+	engine.input(&[0x00]);
+	engine.input(network_tag);
+	engine.input(&[0x00]);
+	engine.input(seed_bytes);
+	let derived_seed = Sha256::from_engine(engine).to_byte_array();
+	PqOnionKeypair::derive_from_seed(PqOnionSuite::DhkemP521MlKem768, &derived_seed)
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -586,12 +613,21 @@ mod tests {
 		let kp2 = derive_node_mlkem768_keypair(&seed, Network::Signet);
 		let kp_regtest = derive_node_mlkem768_keypair(&seed, Network::Regtest);
 
-		assert_eq!(kp1.encapsulation_key_bytes(), kp2.encapsulation_key_bytes());
-		assert_ne!(kp1.encapsulation_key_bytes(), kp_regtest.encapsulation_key_bytes());
+		assert_eq!(kp1.public_key_bytes(), kp2.public_key_bytes());
+		assert_ne!(kp1.public_key_bytes(), kp_regtest.public_key_bytes());
+		assert_eq!(kp1.transport_id(), kp2.transport_id());
+		assert_ne!(kp1.transport_id(), kp_regtest.transport_id());
 
-		let tlv = encode_mlkem768_node_tlv(&kp1.encapsulation_key_bytes()).unwrap();
-		let decoded = decode_mlkem768_node_tlv(&tlv).unwrap();
-		assert_eq!(decoded, Some(kp1.encapsulation_key_bytes()));
+		let tlv = encode_pq_transport_node_tlv(&kp1.public_key_bytes()).unwrap();
+		let decoded = decode_pq_transport_node_tlv(&tlv).unwrap();
+		assert_eq!(decoded, Some(kp1.public_key_bytes()));
+
+		let okp1 = derive_node_pq_onion_keypair(&seed, Network::Signet);
+		let okp2 = derive_node_pq_onion_keypair(&seed, Network::Signet);
+		assert_eq!(okp1.public_key_bytes(), okp2.public_key_bytes());
+		let otlv = encode_pq_onion_node_tlv(&okp1.public_key_bytes()).unwrap();
+		let odecoded = decode_pq_onion_node_tlv(&otlv).unwrap();
+		assert_eq!(odecoded.as_ref().map(|a| a.as_slice()), Some(okp1.public_key_bytes().as_slice()));
 	}
 
 	#[test]

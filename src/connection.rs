@@ -154,7 +154,8 @@ where
 	}
 
 	pub(crate) async fn do_connect_peer_pq(
-		&self, node_id: PublicKey, mlkem_ek: [u8; crate::pq::MLKEM768_EK_LEN], addr: SocketAddress,
+		&self, node_id: PublicKey, their_transport_id: [u8; crate::pq::TRANSPORT_ID_LEN],
+		addr: SocketAddress,
 	) -> Result<(), Error> {
 		if self.peer_manager.peer_by_node_id(&node_id).is_some() {
 			return Ok(());
@@ -171,16 +172,17 @@ where
 
 		let mut pending_connection =
 			PendingConnectionGuard::new(&self.pending_connections, node_id);
-		let res = self.do_connect_peer_pq_internal(node_id, mlkem_ek, addr).await;
+		let res = self.do_connect_peer_pq_internal(node_id, their_transport_id, addr).await;
 		self.propagate_result_to_subscribers(&node_id, res.clone());
 		pending_connection.disarm();
 		res
 	}
 
 	async fn do_connect_peer_pq_internal(
-		&self, node_id: PublicKey, mlkem_ek: [u8; crate::pq::MLKEM768_EK_LEN], addr: SocketAddress,
+		&self, node_id: PublicKey, their_transport_id: [u8; crate::pq::TRANSPORT_ID_LEN],
+		addr: SocketAddress,
 	) -> Result<(), Error> {
-		log_info!(self.logger, "Connecting to peer via hybrid PQNoise: {}@{}", node_id, addr);
+		log_info!(self.logger, "Connecting to peer via #3921 hybrid PQNoise: {}@{}", node_id, addr);
 
 		let socket_addr = addr
 			.to_socket_addrs()
@@ -197,7 +199,7 @@ where
 		let connection_future = lightning_net_tokio::connect_outbound_pq(
 			Arc::clone(&self.peer_manager),
 			node_id,
-			mlkem_ek,
+			their_transport_id,
 			socket_addr,
 		);
 

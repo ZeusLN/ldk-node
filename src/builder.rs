@@ -1258,6 +1258,11 @@ fn build_with_store_internal(
 	} else {
 		None
 	};
+	let pq_onion_keypair = if effective_pq_p2p_config.is_pq_enabled() {
+		Some(Arc::new(crate::pq::derive_node_pq_onion_keypair(&seed_bytes, config.network)))
+	} else {
+		None
+	};
 	let pq_gossip_keypair = if effective_pq_p2p_config.is_pq_enabled() {
 		Some(Arc::new(
 			crate::pq::derive_node_gossip_shrincs_keypair(
@@ -2621,6 +2626,7 @@ fn build_with_store_internal(
 		async_payments_role,
 		pq_p2p_config: effective_pq_p2p_config,
 		pq_transport_keypair,
+		pq_onion_keypair,
 		pq_gossip_keypair,
 		pq_channel_manager,
 	})
@@ -3199,7 +3205,6 @@ mod tests {
 	#[test]
 	fn pq_p2p_config_is_gated_to_signet_and_regtest() {
 		use crate::config::{PqOnionMode, PqP2pConfig, PqTransportMode};
-		use crate::pq::{decode_mlkem768_node_tlv, MLKEM768_EK_LEN};
 		use bitcoin::Network;
 
 		let pq_cfg = PqP2pConfig {
@@ -3256,16 +3261,22 @@ mod tests {
 			let node =
 				builder.build_with_store(test_node_entropy(seed), Arc::clone(&kv_store)).unwrap();
 			assert_eq!(node.pq_p2p_config(), pq_cfg);
-			let pk = node.pq_mlkem_pubkey().expect("expected ML-KEM-768 pubkey on Signet");
-			assert_eq!(pk.len(), MLKEM768_EK_LEN);
+			let pk = node.pq_mlkem_pubkey().expect("expected #3921 hybrid transport pubkey on Signet");
+			assert_eq!(pk.len(), crate::pq::HYBRID_TRANSPORT_PK_LEN);
 			assert_eq!(
-				node.peer_manager.pq_transport_encapsulation_key().as_ref().map(|k| k.as_slice()),
+				node.peer_manager.pq_transport_public_key().as_ref().map(|k| k.as_slice()),
 				Some(pk.as_slice())
 			);
+			let tid = node.pq_transport_id().expect("expected #3921 transport_id on Signet");
+			assert_eq!(tid.len(), crate::pq::TRANSPORT_ID_LEN);
+			assert_eq!(tid.as_slice(), crate::pq::transport_id_from_pubkey(&pk).as_slice());
+
+			let opk = node.pq_onion_pubkey().expect("expected #3473 PQ onion pubkey on Signet");
+			assert_eq!(opk.len(), crate::pq::DHKEM_P521_MLKEM768_PK_LEN);
 			assert!(node.pq_channel_manager.is_some());
 			let tlv =
-				node.pq_node_announcement_tlv().expect("expected ML-KEM-768 node_announcement TLV");
-			let decoded = decode_mlkem768_node_tlv(&tlv).unwrap().unwrap();
+				node.pq_node_announcement_tlv().expect("expected PQ transport node_announcement TLV");
+			let decoded = crate::pq::decode_pq_transport_node_tlv(&tlv).unwrap().unwrap();
 			assert_eq!(decoded.as_slice(), pk.as_slice());
 
 			let gpk = node.pq_gossip_pubkey().expect("expected SHRINCS gossip pubkey on Signet");
@@ -3276,11 +3287,17 @@ mod tests {
 				crate::pq::decode_shrincs_gossip_node_tlv(&gtlv, &node.node_id()).unwrap().unwrap();
 			assert_eq!(decoded_gpk.as_slice(), gpk.as_slice());
 
-			// Combined outgoing node_announcement excess_data carries both TLVs in ascending order.
+			let otlv = node
+				.pq_onion_node_announcement_tlv()
+				.expect("expected PQ onion node_announcement TLV");
+			let decoded_opk = crate::pq::decode_pq_onion_node_tlv(&otlv).unwrap().unwrap();
+			assert_eq!(decoded_opk.as_slice(), opk.as_slice());
+
+			// Combined outgoing node_announcement excess_data carries all 3 TLVs in ascending order.
 			let excess = node.pq_node_announcement_excess_data();
-			assert_eq!(excess.len(), tlv.len() + gtlv.len());
+			assert_eq!(excess.len(), tlv.len() + gtlv.len() + otlv.len());
 			assert_eq!(
-				decode_mlkem768_node_tlv(&excess).unwrap().unwrap().as_slice(),
+				crate::pq::decode_pq_transport_node_tlv(&excess).unwrap().unwrap().as_slice(),
 				pk.as_slice()
 			);
 			assert_eq!(
@@ -3289,6 +3306,10 @@ mod tests {
 					.unwrap()
 					.as_slice(),
 				gpk.as_slice()
+			);
+			assert_eq!(
+				crate::pq::decode_pq_onion_node_tlv(&excess).unwrap().unwrap().as_slice(),
+				opk.as_slice()
 			);
 			(pk, gpk)
 		};

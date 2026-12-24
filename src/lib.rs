@@ -230,6 +230,7 @@ pub struct Node {
 	async_payments_role: Option<AsyncPaymentsRole>,
 	pq_p2p_config: PqP2pConfig,
 	pq_transport_keypair: Option<Arc<crate::pq::PqTransportKeypair>>,
+	pq_onion_keypair: Option<Arc<crate::pq::PqOnionKeypair>>,
 	pq_gossip_keypair: Option<Arc<crate::pq::PqGossipKeypair>>,
 	pq_channel_manager: Option<Arc<crate::pq::LocalPqChannelManager>>,
 }
@@ -927,29 +928,52 @@ impl Node {
 		self.pq_p2p_config
 	}
 
-	/// Returns this node's 1,184-byte static FIPS 203 ML-KEM-768 encapsulation key when
-	/// post-quantum P2P or onion routing is enabled on Signet (SHRINCSnet) or Regtest.
+	/// Returns this node's 1,250-byte static `#3921` `ML-KEM-768 + P521packed` transport public
+	/// key when post-quantum P2P is enabled on Signet (SHRINCSnet) or Regtest.
 	///
 	/// Returns `None` when running in classical-only mode.
 	pub fn pq_mlkem_pubkey(&self) -> Option<Vec<u8>> {
-		self.pq_transport_keypair.as_ref().map(|kp| kp.encapsulation_key_bytes().to_vec())
+		self.pq_transport_keypair.as_ref().map(|kp| kp.public_key_bytes().to_vec())
 	}
 
-	/// Returns the canonical BigSize `node_announcement` TLV (`type = 65537`) encoding this
-	/// node's ML-KEM-768 encapsulation key for `UnsignedNodeAnnouncement::excess_data`.
-	///
-	/// Returns `None` when post-quantum P2P and onion routing are disabled.
+	/// Returns this node's 32-byte `#3921` `transport_id` tagged hash
+	/// (`H_tag("lightning/transport_id", transport_pk)`) when PQ P2P is enabled.
+	pub fn pq_transport_id(&self) -> Option<Vec<u8>> {
+		self.pq_transport_keypair.as_ref().map(|kp| kp.transport_id().to_vec())
+	}
+
+	/// Returns this node's 1,251-byte dedicated `#3473` `DHKEM-P521 + ML-KEM-768` PQ Sphinx onion
+	/// public key (strictly separate from the BOLT 8 transport keypair per ADR-004).
+	pub fn pq_onion_pubkey(&self) -> Option<Vec<u8>> {
+		self.pq_onion_keypair.as_ref().map(|kp| kp.public_key_bytes())
+	}
+
+	/// Returns the canonical BigSize `node_announcement` TLV (`type = 65537`, 1,250 B) encoding
+	/// this node's `#3921` hybrid transport public key for `UnsignedNodeAnnouncement::excess_data`.
 	pub fn pq_node_announcement_tlv(&self) -> Option<Vec<u8>> {
 		self.pq_transport_keypair
 			.as_ref()
-			.and_then(|kp| crate::pq::encode_mlkem768_node_tlv(&kp.encapsulation_key_bytes()).ok())
+			.and_then(|kp| crate::pq::encode_pq_transport_node_tlv(&kp.public_key_bytes()).ok())
 	}
 
-	/// Returns this node's static FIPS 203 ML-KEM-768 keypair for hybrid BOLT 8 transport and
-	/// hybrid BOLT 4 onion peeling when PQ P2P/onion is enabled.
+	/// Returns the canonical BigSize `node_announcement` TLV (`type = 65543`, 1,251 B) encoding
+	/// this node's dedicated `#3473` PQ Sphinx onion public key.
+	pub fn pq_onion_node_announcement_tlv(&self) -> Option<Vec<u8>> {
+		self.pq_onion_keypair
+			.as_ref()
+			.and_then(|kp| crate::pq::encode_pq_onion_node_tlv(&kp.public_key_bytes()).ok())
+	}
+
+	/// Returns this node's static `#3921` hybrid transport keypair when PQ P2P is enabled.
 	#[cfg(not(feature = "uniffi"))]
 	pub fn pq_transport_keypair(&self) -> Option<Arc<crate::pq::PqTransportKeypair>> {
 		self.pq_transport_keypair.clone()
+	}
+
+	/// Returns this node's dedicated `#3473` PQ Sphinx onion keypair when PQ P2P/onion is enabled.
+	#[cfg(not(feature = "uniffi"))]
+	pub fn pq_onion_keypair(&self) -> Option<Arc<crate::pq::PqOnionKeypair>> {
+		self.pq_onion_keypair.clone()
 	}
 
 	/// Returns `Some(true)` if the connected peer negotiated hybrid PQNoise (`0x01`) transport,
@@ -965,11 +989,14 @@ impl Node {
 		self.pq_channel_manager.clone()
 	}
 
-	/// Connects to a peer using hybrid secp256k1 + ML-KEM-768 BOLT 8 (`0x01`) transport when
-	/// `mlkem_ek` is a validated 1,184-byte ML-KEM-768 encapsulation key and this node's PQ
-	/// transport mode is not `ClassicalOnly`.
+	/// Connects to a peer using `#3921` 4-act hybrid `ML-KEM-768 + P521packed` BOLT 8 (`0x01`)
+	/// transport.
+	///
+	/// `transport_id_or_pk` may be either the peer's 32-byte `#3921` `transport_id` hash or its
+	/// full 1,250-byte `ML-KEM-768 + P521packed` static public key (which is validated and hashed
+	/// to the 32-byte `transport_id`).
 	pub fn connect_pq(
-		&self, node_id: PublicKey, mlkem_ek: Vec<u8>, address: SocketAddress,
+		&self, node_id: PublicKey, transport_id_or_pk: Vec<u8>, address: SocketAddress,
 	) -> Result<(), Error> {
 		if !*self.is_running.read().unwrap() {
 			return Err(Error::NotRunning);
@@ -980,10 +1007,21 @@ impl Node {
 		) {
 			return self.connect(node_id, address, false);
 		}
-		let ek: [u8; crate::pq::MLKEM768_EK_LEN] =
-			mlkem_ek.try_into().map_err(|_| Error::InvalidPublicKey)?;
-		crate::pq::validate_mlkem768_ek(&ek).map_err(|_| Error::InvalidPublicKey)?;
-		self.runtime.block_on(self.connection_manager.do_connect_peer_pq(node_id, ek, address))
+		let transport_id: [u8; crate::pq::TRANSPORT_ID_LEN] = match transport_id_or_pk.len() {
+			crate::pq::TRANSPORT_ID_LEN => {
+				transport_id_or_pk.try_into().map_err(|_| Error::InvalidPublicKey)?
+			},
+			crate::pq::HYBRID_TRANSPORT_PK_LEN => {
+				let pk: [u8; crate::pq::HYBRID_TRANSPORT_PK_LEN] =
+					transport_id_or_pk.try_into().map_err(|_| Error::InvalidPublicKey)?;
+				crate::pq::validate_hybrid_transport_pk(&pk).map_err(|_| Error::InvalidPublicKey)?;
+				crate::pq::transport_id_from_pubkey(&pk)
+			},
+			_ => return Err(Error::InvalidPublicKey),
+		};
+		self.runtime.block_on(
+			self.connection_manager.do_connect_peer_pq(node_id, transport_id, address),
+		)
 	}
 
 	/// Lists all active post-quantum P2MR channels tracked by [`Self::pq_channel_manager`].
@@ -1095,16 +1133,19 @@ impl Node {
 	}
 
 	/// Builds the combined BOLT 1 `excess_data` TLV stream for outgoing `node_announcement`
-	/// broadcasts in strictly ascending TLV type order (`65537` ML-KEM-768, then `65541`
-	/// dedicated gossip SHRINCS key + binding signature). Returns an empty `Vec` when PQ
-	/// P2P/gossip is inactive.
+	/// broadcasts in strictly ascending TLV type order (`65537` `#3921` hybrid transport pk,
+	/// `65541` dedicated gossip SHRINCS key + binding signature, `65543` `#3473` PQ onion pk).
+	/// Returns an empty `Vec` when PQ P2P/gossip is inactive.
 	pub(crate) fn pq_node_announcement_excess_data(&self) -> Vec<u8> {
 		let mut excess_data = Vec::new();
-		if let Some(mlkem_tlv) = self.pq_node_announcement_tlv() {
-			excess_data.extend_from_slice(&mlkem_tlv);
+		if let Some(transport_tlv) = self.pq_node_announcement_tlv() {
+			excess_data.extend_from_slice(&transport_tlv);
 		}
 		if let Some(gossip_tlv) = self.pq_gossip_node_tlv() {
 			excess_data.extend_from_slice(&gossip_tlv);
+		}
+		if let Some(onion_tlv) = self.pq_onion_node_announcement_tlv() {
+			excess_data.extend_from_slice(&onion_tlv);
 		}
 		excess_data
 	}
