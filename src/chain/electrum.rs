@@ -165,7 +165,7 @@ impl ElectrumChainSource {
 			self.node_metrics.read().unwrap().latest_onchain_wallet_sync_timestamp.is_some();
 
 		self.sync_single_wallet(&electrum_client, &onchain_wallet, incremental_sync).await?;
-		if let Some(p2mr_wallet) = onchain_wallet.p2mr_subwallet() {
+		for p2mr_wallet in onchain_wallet.p2mr_subwallets() {
 			self.sync_single_wallet(&electrum_client, &p2mr_wallet, incremental_sync).await?;
 		}
 

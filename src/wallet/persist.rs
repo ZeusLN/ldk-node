@@ -9,12 +9,14 @@ use std::sync::Arc;
 
 use bdk_chain::Merge;
 use bdk_wallet::{ChangeSet, WalletPersister};
+use lightning::util::persist::KVStoreSync;
 
 use crate::io::utils::{
 	read_bdk_wallet_change_set, write_bdk_wallet_change_descriptor, write_bdk_wallet_descriptor,
 	write_bdk_wallet_indexer, write_bdk_wallet_local_chain, write_bdk_wallet_network,
 	write_bdk_wallet_tx_graph,
 };
+use crate::io::BDK_WALLET_DESCRIPTOR_PRIMARY_NAMESPACE;
 use crate::logger::{log_error, LdkLogger, Logger};
 use crate::types::DynStore;
 pub(crate) struct KVStoreWalletPersister {
@@ -33,6 +35,20 @@ impl KVStoreWalletPersister {
 		kv_store: Arc<DynStore>, secondary_namespace: &'static str, logger: Arc<Logger>,
 	) -> Self {
 		Self { latest_change_set: None, kv_store, secondary_namespace, logger }
+	}
+
+	/// Returns whether any keys exist in this wallet's KVStore namespace.
+	///
+	/// Used to detect partial or corrupted persisted wallet metadata before creating a new wallet
+	/// over existing state. All BDK wallet `ChangeSet` fields share
+	/// `BDK_WALLET_DESCRIPTOR_PRIMARY_NAMESPACE`.
+	pub(crate) fn has_any_persisted_keys(&self) -> Result<bool, std::io::Error> {
+		let keys = KVStoreSync::list(
+			&*self.kv_store,
+			BDK_WALLET_DESCRIPTOR_PRIMARY_NAMESPACE,
+			self.secondary_namespace,
+		)?;
+		Ok(!keys.is_empty())
 	}
 }
 

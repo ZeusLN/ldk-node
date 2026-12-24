@@ -153,6 +153,81 @@ where
 		}
 	}
 
+	pub(crate) async fn do_connect_peer_pq(
+		&self, node_id: PublicKey, their_transport_id: [u8; crate::pq::TRANSPORT_ID_LEN],
+		addr: SocketAddress,
+	) -> Result<(), Error> {
+		if self.peer_manager.peer_by_node_id(&node_id).is_some() {
+			return Ok(());
+		}
+
+		let pending_ready_receiver_opt = self.register_or_subscribe_pending_connection(&node_id);
+		if let Some(pending_connection_ready_receiver) = pending_ready_receiver_opt {
+			return pending_connection_ready_receiver.await.map_err(|e| {
+				debug_assert!(false, "Failed to receive PQ connection result: {:?}", e);
+				log_error!(self.logger, "Failed to receive PQ connection result: {:?}", e);
+				Error::ConnectionFailed
+			})?;
+		}
+
+		let mut pending_connection =
+			PendingConnectionGuard::new(&self.pending_connections, node_id);
+		let res = self.do_connect_peer_pq_internal(node_id, their_transport_id, addr).await;
+		self.propagate_result_to_subscribers(&node_id, res.clone());
+		pending_connection.disarm();
+		res
+	}
+
+	async fn do_connect_peer_pq_internal(
+		&self, node_id: PublicKey, their_transport_id: [u8; crate::pq::TRANSPORT_ID_LEN],
+		addr: SocketAddress,
+	) -> Result<(), Error> {
+		log_info!(self.logger, "Connecting to peer via #3921 hybrid PQNoise: {}@{}", node_id, addr);
+
+		let socket_addr = addr
+			.to_socket_addrs()
+			.map_err(|e| {
+				log_error!(self.logger, "Failed to resolve network address {}: {}", addr, e);
+				Error::InvalidSocketAddress
+			})?
+			.next()
+			.ok_or_else(|| {
+				log_error!(self.logger, "Failed to resolve network address {}", addr);
+				Error::InvalidSocketAddress
+			})?;
+
+		let connection_future = lightning_net_tokio::connect_outbound_pq(
+			Arc::clone(&self.peer_manager),
+			node_id,
+			their_transport_id,
+			socket_addr,
+		);
+
+		match connection_future.await {
+			Some(connection_closed_future) => {
+				let mut connection_closed_future = Box::pin(connection_closed_future);
+				loop {
+					tokio::select! {
+						_ = &mut connection_closed_future => {
+							log_info!(self.logger, "PQ peer connection closed: {}@{}", node_id, addr);
+							break Err(Error::ConnectionFailed);
+						},
+						_ = tokio::time::sleep(Duration::from_millis(10)) => {},
+					};
+
+					match self.peer_manager.peer_by_node_id(&node_id) {
+						Some(_) => break Ok(()),
+						None => continue,
+					}
+				}
+			},
+			None => {
+				log_error!(self.logger, "Failed to connect to PQ peer: {}@{}", node_id, addr);
+				Err(Error::ConnectionFailed)
+			},
+		}
+	}
+
 	fn register_or_subscribe_pending_connection(
 		&self, node_id: &PublicKey,
 	) -> Option<tokio::sync::oneshot::Receiver<Result<(), Error>>> {

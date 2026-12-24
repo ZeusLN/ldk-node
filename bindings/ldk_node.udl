@@ -155,6 +155,16 @@ interface Node {
 	PqP2pConfig pq_p2p_config();
 	bytes? pq_mlkem_pubkey();
 	bytes? pq_node_announcement_tlv();
+	bytes? pq_gossip_pubkey();
+	bytes? pq_gossip_node_tlv();
+	boolean? peer_uses_pq_transport(PublicKey node_id);
+	[Throws=NodeError]
+	void connect_pq(PublicKey node_id, bytes mlkem_ek, SocketAddress address);
+	sequence<PqChannelSummary> list_pq_channels();
+	[Throws=NodeError]
+	ChannelId open_pq_channel(PublicKey node_id, u64 funding_satoshis, u64 push_msat, ChannelCryptoType? preferred_type);
+	[Throws=NodeError]
+	void close_pq_channel([ByRef]ChannelId channel_id, [ByRef]Address destination_address, u64 fee_satoshis, boolean use_emergency_shrincs);
 	Bolt11Payment bolt11_payment();
 	Bolt12Payment bolt12_payment();
 	SpontaneousPayment spontaneous_payment();
@@ -302,12 +312,18 @@ interface SpontaneousPayment {
 enum OnchainAddressType {
 	"P2wpkh",
 	"P2mr",
+	"P2mrTripleBagged",
+	"P2mrDoubleProtection",
+	"P2mrLowestFee",
 };
 
 enum P2mrDescriptorPolicy {
 	"Hybrid",
 	"DualLeaf",
 	"HashstoneThreeLeaf",
+	"TripleBagged",
+	"DoubleProtection",
+	"SingleProtection",
 };
 
 enum P2mrSpendPath {
@@ -315,6 +331,7 @@ enum P2mrSpendPath {
 	"Shrincs",
 	"Ecc",
 	"P521",
+	"TripleBagged",
 };
 
 dictionary P2mrWalletConfig {
@@ -730,14 +747,31 @@ dictionary OutPoint {
 enum ChannelCryptoType {
 	"P2wsh",
 	"P2tr",
-	"P2mrHybrid",
-	"P2mrMusig2",
-	"P2mrShrincs",
-	"P2mrTripleBagged",
-	"P2mrP521Shrincs",
-	"P2mrEccP521",
-	"P2mrP521",
 	"P2mrHashstoneTree",
+	"P2mrP521Tree",
+};
+
+enum PqChannelLifecyclePhase {
+	"AwaitingAccept",
+	"AwaitingFunding",
+	"AwaitingReady",
+	"Normal",
+	"Closed",
+};
+
+dictionary PqChannelSummary {
+	ChannelId channel_id;
+	PublicKey counterparty_node_id;
+	ChannelCryptoType channel_crypto_type;
+	PqChannelLifecyclePhase phase;
+	boolean is_opener;
+	u64 funding_satoshis;
+	OutPoint? funding_outpoint;
+	u64 local_balance_msat;
+	u64 remote_balance_msat;
+	u32 active_htlcs;
+	u32 funding_gen;
+	u64? shrincs_funding_remaining;
 };
 
 dictionary ChannelDetails {

@@ -128,6 +128,26 @@ pub enum P2mrDescriptorPolicy {
 	/// via the shared SHRINCS key. Note: P-521 spends require a chain enforcing
 	/// `bip-p521-tapscript` (SHRINCSnet currently rejects P-521 spends as non-standard).
 	HashstoneThreeLeaf,
+	/// Single-leaf triple-bagged Hashstone policy:
+	/// `mr(multi_mr(3, <ecc>, p521(<p521>), shrincs(<pk>)))`.
+	///
+	/// Every spend requires ALL THREE signatures: secp256k1 BIP 340 Schnorr, P-521 (`secp521r1`),
+	/// and SHRINCS post-quantum, with no alternative spend leaf in the Merkle tree.
+	TripleBagged,
+	/// Two-leaf Hashstone double-protection policy:
+	/// `mr({multi_mr(2, <ecc>, p521(<p521>)), pk_mr(shrincs(<pk>))})`.
+	///
+	/// Normal ("Cheapest") spends require both secp256k1 and P-521 without consuming stateful
+	/// SHRINCS signatures; quantum-safe spends use the independent SHRINCS leaf.
+	DoubleProtection,
+	/// Three-leaf Hashstone single-protection policy with a middle secp256k1 + P-521 fallback:
+	/// `mr({pk_mr(<ecc>), {multi_mr(2, <ecc>, p521(<p521>)), pk_mr(shrincs(<pk>))}})`.
+	///
+	/// Everyday spends use compact secp256k1 only (`P2mrSpendPath::Ecc`) without revealing the
+	/// shared SHRINCS key. If secp256k1 alone is weakened, coins can rescue via the middle
+	/// `secp256k1 + P-521` leaf (`P2mrSpendPath::P521`) before falling back to `SHRINCS`
+	/// (`P2mrSpendPath::Shrincs`).
+	SingleProtection,
 }
 
 /// The spend path used when spending from a Pay-to-Merkle-Root (P2MR) wallet.
@@ -150,9 +170,14 @@ pub enum P2mrSpendPath {
 	/// Spend through the classical BIP 340 secp256k1 leaf (`OP_CHECKSIG`) in a dual-leaf or
 	/// three-leaf wallet.
 	Ecc,
-	/// Spend through the Hashstone P-521 (`secp521r1`) Schnorr leaf (`OP_CHECKSIG`,
-	/// `key_version = 0x04`) in a [`P2mrDescriptorPolicy::HashstoneThreeLeaf`] wallet.
+	/// Spend through the Hashstone P-521 (`secp521r1`) leaf: standalone `P-521` on
+	/// [`P2mrDescriptorPolicy::HashstoneThreeLeaf`], or composite `secp256k1 + P-521` middle
+	/// fallback on [`P2mrDescriptorPolicy::SingleProtection`] and
+	/// [`P2mrDescriptorPolicy::DoubleProtection`].
 	P521,
+	/// Triple-bagged Hashstone spend: requires secp256k1, P-521, and SHRINCS signatures in the
+	/// single 3-of-3 leaf (`OP_CHECKSIG` + `OP_CHECKSIGADD` + `OP_CHECKSHRINCSADD`).
+	TripleBagged,
 }
 
 /// Configuration for a Pay-to-Merkle-Root (P2MR, BIP 360) wallet with SHRINCS signing.
@@ -767,11 +792,30 @@ pub enum AsyncPaymentsRole {
 pub enum OnchainAddressType {
 	/// Native SegWit v0 Pay-to-Witness-Public-Key-Hash (BIP 84, `bc1q` / `tb1q` / `bcrt1q`).
 	P2wpkh,
-	/// Post-quantum SegWit v2 Pay-to-Merkle-Root (BIP 360 + SHRINCS, `bc1z` / `tb1z` / `bcrt1z`).
+	/// Post-quantum SegWit v2 Pay-to-Merkle-Root double-bagged hybrid
+	/// (BIP 360 `secp256k1 + SHRINCS`, `bc1z` / `tb1z` / `bcrt1z`).
 	/// Requires [`Builder::set_p2mr_wallet`] to be configured.
 	///
 	/// [`Builder::set_p2mr_wallet`]: crate::Builder::set_p2mr_wallet
 	P2mr,
+	/// Post-quantum SegWit v2 Pay-to-Merkle-Root triple-bagged Hashstone
+	/// (BIP 360 `secp256k1 + P-521 + SHRINCS`, `bc1z` / `tb1z` / `bcrt1z`).
+	/// Requires [`Builder::set_p2mr_wallet`] to be configured.
+	///
+	/// [`Builder::set_p2mr_wallet`]: crate::Builder::set_p2mr_wallet
+	P2mrTripleBagged,
+	/// Post-quantum SegWit v2 Pay-to-Merkle-Root double protection
+	/// (BIP 360 `(secp256k1 + P-521) OR SHRINCS`, `bc1z` / `tb1z` / `bcrt1z`).
+	/// Requires [`Builder::set_p2mr_wallet`] to be configured.
+	///
+	/// [`Builder::set_p2mr_wallet`]: crate::Builder::set_p2mr_wallet
+	P2mrDoubleProtection,
+	/// Post-quantum SegWit v2 Pay-to-Merkle-Root lowest fee
+	/// (BIP 360 `secp256k1 OR SHRINCS`, `bc1z` / `tb1z` / `bcrt1z`).
+	/// Requires [`Builder::set_p2mr_wallet`] to be configured.
+	///
+	/// [`Builder::set_p2mr_wallet`]: crate::Builder::set_p2mr_wallet
+	P2mrLowestFee,
 }
 
 #[cfg(test)]

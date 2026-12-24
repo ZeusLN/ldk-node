@@ -179,8 +179,8 @@ use types::{
 	Graph, KeysManager, OnionMessenger, PaymentStore, PeerManager, Router, Scorer, Sweeper, Wallet,
 };
 pub use types::{
-	ChannelCryptoType, ChannelDetails, CustomTlvRecord, DynStore, PeerDetails, SyncAndAsyncKVStore,
-	UserChannelId,
+	ChannelCryptoType, ChannelDetails, CustomTlvRecord, DynStore, PeerDetails,
+	PqChannelLifecyclePhase, PqChannelSummary, SyncAndAsyncKVStore, UserChannelId,
 };
 use wallet::SpliceInInputs;
 pub use {
@@ -230,6 +230,9 @@ pub struct Node {
 	async_payments_role: Option<AsyncPaymentsRole>,
 	pq_p2p_config: PqP2pConfig,
 	pq_transport_keypair: Option<Arc<crate::pq::PqTransportKeypair>>,
+	pq_onion_keypair: Option<Arc<crate::pq::PqOnionKeypair>>,
+	pq_gossip_keypair: Option<Arc<crate::pq::PqGossipKeypair>>,
+	pq_channel_manager: Option<Arc<crate::pq::LocalPqChannelManager>>,
 }
 
 impl Node {
@@ -524,6 +527,7 @@ impl Node {
 		let bcast_node_metrics = Arc::clone(&self.node_metrics);
 		let mut stop_bcast = self.stop_sender.subscribe();
 		let node_alias = self.config.node_alias.clone();
+		let bcast_pq_excess_data = self.pq_node_announcement_excess_data();
 		if may_announce_channel(&self.config).is_ok() {
 			self.runtime.spawn_cancellable_background_task(async move {
 				// We check every 30 secs whether our last broadcast is NODE_ANN_BCAST_INTERVAL away.
@@ -577,7 +581,20 @@ impl Node {
 							};
 
 							if let Some(node_alias) = node_alias.as_ref() {
-								bcast_pm.broadcast_node_announcement([0; 3], node_alias.0, addresses);
+								if bcast_pq_excess_data.is_empty() {
+									bcast_pm.broadcast_node_announcement(
+										[0; 3],
+										node_alias.0,
+										addresses,
+									);
+								} else {
+									bcast_pm.broadcast_node_announcement_with_excess_data(
+										[0; 3],
+										node_alias.0,
+										addresses,
+										bcast_pq_excess_data.clone(),
+									);
+								}
 
 								let unix_time_secs_opt =
 									SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs());
@@ -911,29 +928,233 @@ impl Node {
 		self.pq_p2p_config
 	}
 
-	/// Returns this node's 1,184-byte static FIPS 203 ML-KEM-768 encapsulation key when
-	/// post-quantum P2P or onion routing is enabled on Signet (SHRINCSnet) or Regtest.
+	/// Returns this node's 1,250-byte static `#3921` `ML-KEM-768 + P521packed` transport public
+	/// key when post-quantum P2P is enabled on Signet (SHRINCSnet) or Regtest.
 	///
 	/// Returns `None` when running in classical-only mode.
 	pub fn pq_mlkem_pubkey(&self) -> Option<Vec<u8>> {
-		self.pq_transport_keypair.as_ref().map(|kp| kp.encapsulation_key_bytes().to_vec())
+		self.pq_transport_keypair.as_ref().map(|kp| kp.public_key_bytes().to_vec())
 	}
 
-	/// Returns the canonical BigSize `node_announcement` TLV (`type = 65537`) encoding this
-	/// node's ML-KEM-768 encapsulation key for `UnsignedNodeAnnouncement::excess_data`.
-	///
-	/// Returns `None` when post-quantum P2P and onion routing are disabled.
+	/// Returns this node's 32-byte `#3921` `transport_id` tagged hash
+	/// (`H_tag("lightning/transport_id", transport_pk)`) when PQ P2P is enabled.
+	pub fn pq_transport_id(&self) -> Option<Vec<u8>> {
+		self.pq_transport_keypair.as_ref().map(|kp| kp.transport_id().to_vec())
+	}
+
+	/// Returns this node's 1,251-byte dedicated `#3473` `DHKEM-P521 + ML-KEM-768` PQ Sphinx onion
+	/// public key (strictly separate from the BOLT 8 transport keypair per ADR-004).
+	pub fn pq_onion_pubkey(&self) -> Option<Vec<u8>> {
+		self.pq_onion_keypair.as_ref().map(|kp| kp.public_key_bytes())
+	}
+
+	/// Returns the canonical BigSize `node_announcement` TLV (`type = 65537`, 1,250 B) encoding
+	/// this node's `#3921` hybrid transport public key for `UnsignedNodeAnnouncement::excess_data`.
 	pub fn pq_node_announcement_tlv(&self) -> Option<Vec<u8>> {
 		self.pq_transport_keypair
 			.as_ref()
-			.and_then(|kp| crate::pq::encode_mlkem768_node_tlv(&kp.encapsulation_key_bytes()).ok())
+			.and_then(|kp| crate::pq::encode_pq_transport_node_tlv(&kp.public_key_bytes()).ok())
 	}
 
-	/// Returns this node's static FIPS 203 ML-KEM-768 keypair for hybrid BOLT 8 transport and
-	/// hybrid BOLT 4 onion peeling when PQ P2P/onion is enabled.
+	/// Returns the canonical BigSize `node_announcement` TLV (`type = 65543`, 1,251 B) encoding
+	/// this node's dedicated `#3473` PQ Sphinx onion public key.
+	pub fn pq_onion_node_announcement_tlv(&self) -> Option<Vec<u8>> {
+		self.pq_onion_keypair
+			.as_ref()
+			.and_then(|kp| crate::pq::encode_pq_onion_node_tlv(&kp.public_key_bytes()).ok())
+	}
+
+	/// Returns this node's static `#3921` hybrid transport keypair when PQ P2P is enabled.
 	#[cfg(not(feature = "uniffi"))]
 	pub fn pq_transport_keypair(&self) -> Option<Arc<crate::pq::PqTransportKeypair>> {
 		self.pq_transport_keypair.clone()
+	}
+
+	/// Returns this node's dedicated `#3473` PQ Sphinx onion keypair when PQ P2P/onion is enabled.
+	#[cfg(not(feature = "uniffi"))]
+	pub fn pq_onion_keypair(&self) -> Option<Arc<crate::pq::PqOnionKeypair>> {
+		self.pq_onion_keypair.clone()
+	}
+
+	/// Returns `Some(true)` if the connected peer negotiated hybrid PQNoise (`0x01`) transport,
+	/// `Some(false)` if it negotiated classical BOLT 8 (`0x00`), or `None` if not connected.
+	pub fn peer_uses_pq_transport(&self, node_id: PublicKey) -> Option<bool> {
+		self.peer_manager.peer_uses_pq_transport(&node_id)
+	}
+
+	/// Returns this node's live [`crate::pq::LocalPqChannelManager`] on Signet (SHRINCSnet) and
+	/// Regtest when PQ channels or PQ P2P are enabled.
+	#[cfg(not(feature = "uniffi"))]
+	pub fn pq_channel_manager(&self) -> Option<Arc<crate::pq::LocalPqChannelManager>> {
+		self.pq_channel_manager.clone()
+	}
+
+	/// Connects to a peer using `#3921` 4-act hybrid `ML-KEM-768 + P521packed` BOLT 8 (`0x01`)
+	/// transport.
+	///
+	/// `transport_id_or_pk` may be either the peer's 32-byte `#3921` `transport_id` hash or its
+	/// full 1,250-byte `ML-KEM-768 + P521packed` static public key (which is validated and hashed
+	/// to the 32-byte `transport_id`).
+	pub fn connect_pq(
+		&self, node_id: PublicKey, transport_id_or_pk: Vec<u8>, address: SocketAddress,
+	) -> Result<(), Error> {
+		if !*self.is_running.read().unwrap() {
+			return Err(Error::NotRunning);
+		}
+		if matches!(
+			self.pq_p2p_config.transport_mode,
+			crate::config::PqTransportMode::ClassicalOnly
+		) {
+			return self.connect(node_id, address, false);
+		}
+		let transport_id: [u8; crate::pq::TRANSPORT_ID_LEN] = match transport_id_or_pk.len() {
+			crate::pq::TRANSPORT_ID_LEN => {
+				transport_id_or_pk.try_into().map_err(|_| Error::InvalidPublicKey)?
+			},
+			crate::pq::HYBRID_TRANSPORT_PK_LEN => {
+				let pk: [u8; crate::pq::HYBRID_TRANSPORT_PK_LEN] =
+					transport_id_or_pk.try_into().map_err(|_| Error::InvalidPublicKey)?;
+				crate::pq::validate_hybrid_transport_pk(&pk).map_err(|_| Error::InvalidPublicKey)?;
+				crate::pq::transport_id_from_pubkey(&pk)
+			},
+			_ => return Err(Error::InvalidPublicKey),
+		};
+		self.runtime.block_on(
+			self.connection_manager.do_connect_peer_pq(node_id, transport_id, address),
+		)
+	}
+
+	/// Lists all active post-quantum P2MR channels tracked by [`Self::pq_channel_manager`].
+	///
+	/// Always returns an empty list on non-SHRINCSnet/non-Regtest networks.
+	pub fn list_pq_channels(&self) -> Vec<PqChannelSummary> {
+		self.pq_channel_manager
+			.as_ref()
+			.map(|mgr| mgr.list_channels().into_iter().map(Into::into).collect())
+			.unwrap_or_default()
+	}
+
+	/// Returns `true` if the on-chain wallet can build a relay-valid BIP 431 TRUC v3 P2A
+	/// anchor-bump child transaction (rejects post-restore stateless-only SHRINCS wallets
+	/// whose `5,777 B` signatures exceed BIP 431's 4,000 WU child limit).
+	pub fn can_bump_truc_p2a_anchors(&self) -> bool {
+		let key_state = self.wallet.shrincs_key_state().ok().flatten();
+		crate::pq::check_truc_p2a_anchor_bump_capability(self.wallet.p2mr_spend_path(), key_state)
+			.is_ok()
+	}
+
+	/// Initiates a live post-quantum P2MR channel open (`33001`) to an already connected peer.
+	///
+	/// Strictly gated to Signet (SHRINCSnet) and Regtest where `pq_channel_manager` is enabled.
+	pub fn open_pq_channel(
+		&self, node_id: PublicKey, funding_satoshis: u64, push_msat: u64,
+		preferred_type: Option<ChannelCryptoType>,
+	) -> Result<lightning::ln::types::ChannelId, Error> {
+		if !*self.is_running.read().unwrap() {
+			return Err(Error::NotRunning);
+		}
+		let mgr = self.pq_channel_manager.as_ref().ok_or_else(|| Error::ChannelCreationFailed {
+			message: "PQ channels are not enabled on this network".to_string(),
+		})?;
+		let key_state = self.wallet.shrincs_key_state().ok().flatten();
+		crate::pq::check_truc_p2a_anchor_bump_capability(self.wallet.p2mr_spend_path(), key_state)
+			.map_err(|msg| Error::ChannelCreationFailed { message: msg.to_string() })?;
+		let policy_override = preferred_type.map(|ct| match ct {
+			ChannelCryptoType::P2wsh | ChannelCryptoType::P2tr => {
+				crate::pq::ChannelCryptoPolicy::ClassicalOnly
+			},
+			ChannelCryptoType::P2mrHashstoneTree => {
+				crate::pq::ChannelCryptoPolicy::HashstonePreferred {
+					preferred: lightning::types::features::ChannelCryptoType::P2mrHashstoneTree,
+					allow_fallback_tiers: true,
+					allow_classical_fallback: false,
+				}
+			},
+			ChannelCryptoType::P2mrP521Tree => {
+				crate::pq::ChannelCryptoPolicy::HashstonePreferred {
+					preferred: lightning::types::features::ChannelCryptoType::P2mrP521Tree,
+					allow_fallback_tiers: false,
+					allow_classical_fallback: false,
+				}
+			},
+		});
+		let channel_id = {
+			use lightning::sign::EntropySource;
+			lightning::ln::types::ChannelId(self.keys_manager.get_secure_random_bytes())
+		};
+		mgr.initiate_channel(node_id, channel_id, funding_satoshis, push_msat, policy_override)
+			.map_err(|e| Error::ChannelCreationFailed {
+				message: format!("PQ channel open failed: {:?}", e),
+			})?;
+		self.peer_manager.process_events();
+		Ok(channel_id)
+	}
+
+	/// Initiates cooperative closure of a live post-quantum P2MR channel (`33029`), optionally
+	/// spending through the SHRINCS quantum-emergency fallback leaf on `HashstoneTree` channels.
+	pub fn close_pq_channel(
+		&self, channel_id: &lightning::ln::types::ChannelId,
+		destination_address: &bitcoin::Address, fee_satoshis: u64, use_emergency_shrincs: bool,
+	) -> Result<(), Error> {
+		if !*self.is_running.read().unwrap() {
+			return Err(Error::NotRunning);
+		}
+		let mgr = self.pq_channel_manager.as_ref().ok_or(Error::ChannelClosingFailed)?;
+		mgr.close_channel(
+			*channel_id,
+			destination_address.script_pubkey(),
+			fee_satoshis,
+			use_emergency_shrincs,
+		)
+		.map_err(|_| Error::ChannelClosingFailed)?;
+		self.peer_manager.process_events();
+		Ok(())
+	}
+
+	/// Returns this node's dedicated 48-byte gossip SHRINCS public key when post-quantum
+	/// P2P/gossip is enabled on Signet (SHRINCSnet) or Regtest.
+	///
+	/// Strictly isolated from on-chain P2MR wallet keys and channel funding keys. Returns `None`
+	/// when running in classical-only mode.
+	pub fn pq_gossip_pubkey(&self) -> Option<Vec<u8>> {
+		self.pq_gossip_keypair.as_ref().map(|kp| kp.pubkey().to_vec())
+	}
+
+	/// Returns the canonical BigSize `node_announcement` TLV (`type = 65541`, 112-byte payload)
+	/// binding this node's dedicated gossip SHRINCS public key to its secp256k1 `node_id`.
+	///
+	/// Returns `None` when post-quantum P2P/gossip is disabled.
+	pub fn pq_gossip_node_tlv(&self) -> Option<Vec<u8>> {
+		let kp = self.pq_gossip_keypair.as_ref()?;
+		let node_sk = self.keys_manager.get_node_secret_key();
+		let pk = kp.pubkey();
+		let binding_sig = crate::pq::sign_shrincs_gossip_binding(&node_sk, &pk);
+		crate::pq::encode_shrincs_gossip_node_tlv(&pk, &binding_sig).ok()
+	}
+
+	/// Builds the combined BOLT 1 `excess_data` TLV stream for outgoing `node_announcement`
+	/// broadcasts in strictly ascending TLV type order (`65537` `#3921` hybrid transport pk,
+	/// `65541` dedicated gossip SHRINCS key + binding signature, `65543` `#3473` PQ onion pk).
+	/// Returns an empty `Vec` when PQ P2P/gossip is inactive.
+	pub(crate) fn pq_node_announcement_excess_data(&self) -> Vec<u8> {
+		let mut excess_data = Vec::new();
+		if let Some(transport_tlv) = self.pq_node_announcement_tlv() {
+			excess_data.extend_from_slice(&transport_tlv);
+		}
+		if let Some(gossip_tlv) = self.pq_gossip_node_tlv() {
+			excess_data.extend_from_slice(&gossip_tlv);
+		}
+		if let Some(onion_tlv) = self.pq_onion_node_announcement_tlv() {
+			excess_data.extend_from_slice(&onion_tlv);
+		}
+		excess_data
+	}
+
+	/// Returns this node's dedicated stateless gossip SHRINCS keypair when PQ P2P/gossip is
+	/// enabled on Signet (SHRINCSnet) or Regtest.
+	#[cfg(not(feature = "uniffi"))]
+	pub fn pq_gossip_keypair(&self) -> Option<Arc<crate::pq::PqGossipKeypair>> {
+		self.pq_gossip_keypair.clone()
 	}
 
 	/// Returns a payment handler allowing to create and pay [BOLT 11] invoices.

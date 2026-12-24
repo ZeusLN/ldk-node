@@ -373,7 +373,7 @@ dependencies = [
 [[package]]
 name = "bdk_shrincs"
 version = "0.1.0"
-source = "git+https://github.com/ZeusLN/bdk-hashstone?rev=c064e1ec4e1f0011aec83c8a425a8f195d57a27f#c064e1ec4e1f0011aec83c8a425a8f195d57a27f"
+source = "git+https://github.com/ZeusLN/bdk-hashstone?rev=4d8946acd12363f7efb778c81a5b775d859bbb5c#4d8946acd12363f7efb778c81a5b775d859bbb5c"
 dependencies = [
  "bitcoin_hashes",
 ]
@@ -408,7 +408,7 @@ dependencies = [
 [[package]]
 name = "bdk_wallet"
 version = "4.0.0-alpha.0"
-source = "git+https://github.com/ZeusLN/bdk-hashstone?rev=c064e1ec4e1f0011aec83c8a425a8f195d57a27f#c064e1ec4e1f0011aec83c8a425a8f195d57a27f"
+source = "git+https://github.com/ZeusLN/bdk-hashstone?rev=4d8946acd12363f7efb778c81a5b775d859bbb5c#4d8946acd12363f7efb778c81a5b775d859bbb5c"
 dependencies = [
  "bdk_chain",
  "bdk_shrincs",
@@ -1021,6 +1021,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6a996a108feb8b427a6e12fcf6af4aa83409b79d72c15337d7741368131ee004"
 dependencies = [
  "const-oid",
+ "pem-rfc7468",
  "zeroize",
 ]
 
@@ -1043,6 +1044,7 @@ dependencies = [
  "block-buffer 0.12.3",
  "const-oid",
  "crypto-common 0.2.2",
+ "ctutils",
  "zeroize",
 ]
 
@@ -1076,7 +1078,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der",
+ "digest 0.11.3",
  "elliptic-curve",
+ "rfc6979",
  "signature",
  "spki",
  "zeroize",
@@ -1164,9 +1168,11 @@ dependencies = [
  "base16ct",
  "crypto-bigint",
  "crypto-common 0.2.2",
+ "digest 0.11.3",
  "ff",
  "group",
  "hybrid-array",
+ "pem-rfc7468",
  "pkcs8",
  "rand_core 0.10.1",
  "sec1",
@@ -1679,6 +1685,15 @@ name = "hex_lit"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3011d1213f159867b13cfd6ac92d2cd5f1345762c63be3554e84092d85a50bbd"
+
+[[package]]
+name = "hmac"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
+dependencies = [
+ "digest 0.11.3",
+]
 
 [[package]]
 name = "home"
@@ -2329,7 +2344,7 @@ dependencies = [
 [[package]]
 name = "lightning"
 version = "0.3.0-rc5"
-source = "git+https://github.com/ZeusLN/rust-lightning?rev=f9d98703345d21ca1ee9f5a8bcf1fd9402f178b5#f9d98703345d21ca1ee9f5a8bcf1fd9402f178b5"
+source = "git+https://github.com/ZeusLN/rust-lightning?rev=31033581ad7381e73887565a429aebd0496e76ec#31033581ad7381e73887565a429aebd0496e76ec"
 dependencies = [
  "bdk_shrincs",
  "bech32",
@@ -2342,9 +2357,11 @@ dependencies = [
  "lightning-invoice 0.35.0-rc5",
  "lightning-macros 0.2.2+git",
  "lightning-types 0.4.0-rc5",
+ "p521",
  "p521-bitcoin",
- "possiblyrandom 0.2.0 (git+https://github.com/ZeusLN/rust-lightning?rev=f9d98703345d21ca1ee9f5a8bcf1fd9402f178b5)",
+ "possiblyrandom 0.2.0 (git+https://github.com/ZeusLN/rust-lightning?rev=31033581ad7381e73887565a429aebd0496e76ec)",
  "regex",
+ "sha3 0.10.9",
 ]
 
 [[package]]
@@ -2363,7 +2380,7 @@ dependencies = [
 [[package]]
 name = "lightning-background-processor"
 version = "0.3.0-rc5"
-source = "git+https://github.com/ZeusLN/rust-lightning?rev=f9d98703345d21ca1ee9f5a8bcf1fd9402f178b5#f9d98703345d21ca1ee9f5a8bcf1fd9402f178b5"
+source = "git+https://github.com/ZeusLN/rust-lightning?rev=31033581ad7381e73887565a429aebd0496e76ec#31033581ad7381e73887565a429aebd0496e76ec"
 dependencies = [
  "bitcoin",
  "bitcoin-io",
@@ -2371,7 +2388,7 @@ dependencies = [
  "lightning 0.3.0-rc5",
  "lightning-liquidity 0.3.0-rc5",
  "lightning-rapid-gossip-sync 0.3.0-rc5",
- "possiblyrandom 0.2.0 (git+https://github.com/ZeusLN/rust-lightning?rev=f9d98703345d21ca1ee9f5a8bcf1fd9402f178b5)",
+ "possiblyrandom 0.2.0 (git+https://github.com/ZeusLN/rust-lightning?rev=31033581ad7381e73887565a429aebd0496e76ec)",
 ]
 
 [[package]]
@@ -2390,7 +2407,7 @@ dependencies = [
 [[package]]
 name = "lightning-block-sync"
 version = "0.3.0-rc5"
-source = "git+https://github.com/ZeusLN/rust-lightning?rev=f9d98703345d21ca1ee9f5a8bcf1fd9402f178b5#f9d98703345d21ca1ee9f5a8bcf1fd9402f178b5"
+source = "git+https://github.com/ZeusLN/rust-lightning?rev=31033581ad7381e73887565a429aebd0496e76ec#31033581ad7381e73887565a429aebd0496e76ec"
 dependencies = [
  "bitcoin",
  "bitreq",
@@ -2414,7 +2431,7 @@ dependencies = [
 [[package]]
 name = "lightning-invoice"
 version = "0.35.0-rc5"
-source = "git+https://github.com/ZeusLN/rust-lightning?rev=f9d98703345d21ca1ee9f5a8bcf1fd9402f178b5#f9d98703345d21ca1ee9f5a8bcf1fd9402f178b5"
+source = "git+https://github.com/ZeusLN/rust-lightning?rev=31033581ad7381e73887565a429aebd0496e76ec#31033581ad7381e73887565a429aebd0496e76ec"
 dependencies = [
  "bech32",
  "bitcoin",
@@ -2440,7 +2457,7 @@ dependencies = [
 [[package]]
 name = "lightning-liquidity"
 version = "0.3.0-rc5"
-source = "git+https://github.com/ZeusLN/rust-lightning?rev=f9d98703345d21ca1ee9f5a8bcf1fd9402f178b5#f9d98703345d21ca1ee9f5a8bcf1fd9402f178b5"
+source = "git+https://github.com/ZeusLN/rust-lightning?rev=31033581ad7381e73887565a429aebd0496e76ec#31033581ad7381e73887565a429aebd0496e76ec"
 dependencies = [
  "bitcoin",
  "bitreq",
@@ -2467,7 +2484,7 @@ dependencies = [
 [[package]]
 name = "lightning-macros"
 version = "0.2.2+git"
-source = "git+https://github.com/ZeusLN/rust-lightning?rev=f9d98703345d21ca1ee9f5a8bcf1fd9402f178b5#f9d98703345d21ca1ee9f5a8bcf1fd9402f178b5"
+source = "git+https://github.com/ZeusLN/rust-lightning?rev=31033581ad7381e73887565a429aebd0496e76ec#31033581ad7381e73887565a429aebd0496e76ec"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2488,7 +2505,7 @@ dependencies = [
 [[package]]
 name = "lightning-net-tokio"
 version = "0.3.0-rc5"
-source = "git+https://github.com/ZeusLN/rust-lightning?rev=f9d98703345d21ca1ee9f5a8bcf1fd9402f178b5#f9d98703345d21ca1ee9f5a8bcf1fd9402f178b5"
+source = "git+https://github.com/ZeusLN/rust-lightning?rev=31033581ad7381e73887565a429aebd0496e76ec#31033581ad7381e73887565a429aebd0496e76ec"
 dependencies = [
  "bitcoin",
  "lightning 0.3.0-rc5",
@@ -2509,7 +2526,7 @@ dependencies = [
 [[package]]
 name = "lightning-persister"
 version = "0.3.0-rc5"
-source = "git+https://github.com/ZeusLN/rust-lightning?rev=f9d98703345d21ca1ee9f5a8bcf1fd9402f178b5#f9d98703345d21ca1ee9f5a8bcf1fd9402f178b5"
+source = "git+https://github.com/ZeusLN/rust-lightning?rev=31033581ad7381e73887565a429aebd0496e76ec#31033581ad7381e73887565a429aebd0496e76ec"
 dependencies = [
  "bitcoin",
  "lightning 0.3.0-rc5",
@@ -2532,7 +2549,7 @@ dependencies = [
 [[package]]
 name = "lightning-rapid-gossip-sync"
 version = "0.3.0-rc5"
-source = "git+https://github.com/ZeusLN/rust-lightning?rev=f9d98703345d21ca1ee9f5a8bcf1fd9402f178b5#f9d98703345d21ca1ee9f5a8bcf1fd9402f178b5"
+source = "git+https://github.com/ZeusLN/rust-lightning?rev=31033581ad7381e73887565a429aebd0496e76ec#31033581ad7381e73887565a429aebd0496e76ec"
 dependencies = [
  "bitcoin",
  "bitcoin-io",
@@ -2557,7 +2574,7 @@ dependencies = [
 [[package]]
 name = "lightning-transaction-sync"
 version = "0.3.0-rc5"
-source = "git+https://github.com/ZeusLN/rust-lightning?rev=f9d98703345d21ca1ee9f5a8bcf1fd9402f178b5#f9d98703345d21ca1ee9f5a8bcf1fd9402f178b5"
+source = "git+https://github.com/ZeusLN/rust-lightning?rev=31033581ad7381e73887565a429aebd0496e76ec#31033581ad7381e73887565a429aebd0496e76ec"
 dependencies = [
  "bitcoin",
  "electrum-client 0.25.2",
@@ -2579,7 +2596,7 @@ dependencies = [
 [[package]]
 name = "lightning-types"
 version = "0.4.0-rc5"
-source = "git+https://github.com/ZeusLN/rust-lightning?rev=f9d98703345d21ca1ee9f5a8bcf1fd9402f178b5#f9d98703345d21ca1ee9f5a8bcf1fd9402f178b5"
+source = "git+https://github.com/ZeusLN/rust-lightning?rev=31033581ad7381e73887565a429aebd0496e76ec#31033581ad7381e73887565a429aebd0496e76ec"
 dependencies = [
  "bitcoin",
 ]
@@ -2716,7 +2733,7 @@ checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 [[package]]
 name = "miniscript"
 version = "12.3.8"
-source = "git+https://github.com/ZeusLN/bdk-hashstone?rev=44ef889c056756ba33de39ffda7307c3f4876b14#44ef889c056756ba33de39ffda7307c3f4876b14"
+source = "git+https://github.com/ZeusLN/bdk-hashstone?rev=4686cd7d24af4680753ccf55932dc7a3b58cf461#4686cd7d24af4680753ccf55932dc7a3b58cf461"
 dependencies = [
  "bech32",
  "bitcoin",
@@ -2864,6 +2881,7 @@ dependencies = [
  "elliptic-curve",
  "primefield",
  "primeorder",
+ "sha2",
 ]
 
 [[package]]
@@ -2905,6 +2923,15 @@ name = "paste"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
+
+[[package]]
+name = "pem-rfc7468"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a6305423e0e7738146434843d1694d621cce767262b2a86910beab705e4493d9"
+dependencies = [
+ "base64ct",
+]
 
 [[package]]
 name = "percent-encoding"
@@ -3033,7 +3060,7 @@ dependencies = [
 [[package]]
 name = "possiblyrandom"
 version = "0.2.0"
-source = "git+https://github.com/ZeusLN/rust-lightning?rev=f9d98703345d21ca1ee9f5a8bcf1fd9402f178b5#f9d98703345d21ca1ee9f5a8bcf1fd9402f178b5"
+source = "git+https://github.com/ZeusLN/rust-lightning?rev=31033581ad7381e73887565a429aebd0496e76ec#31033581ad7381e73887565a429aebd0496e76ec"
 dependencies = [
  "getrandom 0.2.17",
 ]
@@ -3586,6 +3613,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rfc6979"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b4a459cddafb3fe76b31fd8f1108007566c40301feb64dc7b54656eb7388172b"
+dependencies = [
+ "crypto-bigint",
+ "hmac",
+]
+
+[[package]]
 name = "ring"
 version = "0.17.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3894,6 +3931,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha2"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.2",
+ "digest 0.11.3",
+]
+
+[[package]]
 name = "sha3"
 version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3926,6 +3974,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5"
 dependencies = [
+ "digest 0.11.3",
  "rand_core 0.10.1",
 ]
 

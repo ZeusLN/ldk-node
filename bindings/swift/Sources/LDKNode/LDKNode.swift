@@ -2918,6 +2918,10 @@ public protocol NodeProtocol : AnyObject {
     
     func payment(paymentId: PaymentId)  -> PaymentDetails?
     
+    func pqGossipNodeTlv()  -> Data?
+    
+    func pqGossipPubkey()  -> Data?
+    
     func pqMlkemPubkey()  -> Data?
     
     func pqNodeAnnouncementTlv()  -> Data?
@@ -3269,6 +3273,20 @@ open func payment(paymentId: PaymentId) -> PaymentDetails? {
     return try!  FfiConverterOptionTypePaymentDetails.lift(try! rustCall() {
     uniffi_ldk_node_fn_method_node_payment(self.uniffiClonePointer(),
         FfiConverterTypePaymentId.lower(paymentId),$0
+    )
+})
+}
+    
+open func pqGossipNodeTlv() -> Data? {
+    return try!  FfiConverterOptionData.lift(try! rustCall() {
+    uniffi_ldk_node_fn_method_node_pq_gossip_node_tlv(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+open func pqGossipPubkey() -> Data? {
+    return try!  FfiConverterOptionData.lift(try! rustCall() {
+    uniffi_ldk_node_fn_method_node_pq_gossip_pubkey(self.uniffiClonePointer(),$0
     )
 })
 }
@@ -10211,6 +10229,7 @@ public enum OnchainAddressType {
     
     case p2wpkh
     case p2mr
+    case p2mrTripleBagged
 }
 
 
@@ -10228,6 +10247,8 @@ public struct FfiConverterTypeOnchainAddressType: FfiConverterRustBuffer {
         
         case 2: return .p2mr
         
+        case 3: return .p2mrTripleBagged
+        
         default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
@@ -10242,6 +10263,10 @@ public struct FfiConverterTypeOnchainAddressType: FfiConverterRustBuffer {
         
         case .p2mr:
             writeInt(&buf, Int32(2))
+        
+        
+        case .p2mrTripleBagged:
+            writeInt(&buf, Int32(3))
         
         }
     }
@@ -10276,6 +10301,7 @@ public enum P2mrDescriptorPolicy {
     case hybrid
     case dualLeaf
     case hashstoneThreeLeaf
+    case tripleBagged
 }
 
 
@@ -10295,6 +10321,8 @@ public struct FfiConverterTypeP2mrDescriptorPolicy: FfiConverterRustBuffer {
         
         case 3: return .hashstoneThreeLeaf
         
+        case 4: return .tripleBagged
+        
         default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
@@ -10313,6 +10341,10 @@ public struct FfiConverterTypeP2mrDescriptorPolicy: FfiConverterRustBuffer {
         
         case .hashstoneThreeLeaf:
             writeInt(&buf, Int32(3))
+        
+        
+        case .tripleBagged:
+            writeInt(&buf, Int32(4))
         
         }
     }
@@ -10348,6 +10380,7 @@ public enum P2mrSpendPath {
     case shrincs
     case ecc
     case p521
+    case tripleBagged
 }
 
 
@@ -10368,6 +10401,8 @@ public struct FfiConverterTypeP2mrSpendPath: FfiConverterRustBuffer {
         case 3: return .ecc
         
         case 4: return .p521
+        
+        case 5: return .tripleBagged
         
         default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -10391,6 +10426,10 @@ public struct FfiConverterTypeP2mrSpendPath: FfiConverterRustBuffer {
         
         case .p521:
             writeInt(&buf, Int32(4))
+        
+        
+        case .tripleBagged:
+            writeInt(&buf, Int32(5))
         
         }
     }
@@ -14548,6 +14587,12 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ldk_node_checksum_method_node_payment() != 60296) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_ldk_node_checksum_method_node_pq_gossip_node_tlv() != 5595) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_ldk_node_checksum_method_node_pq_gossip_pubkey() != 40495) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ldk_node_checksum_method_node_pq_mlkem_pubkey() != 28463) {

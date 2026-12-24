@@ -449,8 +449,8 @@ pub struct ChannelDetails {
 	pub inbound_htlc_maximum_msat: Option<u64>,
 	/// Set of configurable parameters that affect channel operation.
 	pub config: ChannelConfig,
-	/// Cryptographic funding/commitment format of this channel (`P2wsh`, `P2tr`, `P2mrHybrid`,
-	/// `P2mrMusig2`, or `P2mrShrincs`).
+	/// Cryptographic funding/commitment format of this channel (`P2wsh`, `P2tr`,
+	/// `P2mrHashstoneTree`, or `P2mrP521Tree`).
 	pub channel_crypto_type: ChannelCryptoType,
 	/// True when this channel uses zero-fee TRUC v3 commitments with P2A anchors.
 	pub is_truc: bool,
@@ -467,23 +467,12 @@ pub enum ChannelCryptoType {
 	P2wsh,
 	/// Simple Taproot Channel (P2TR, secp256k1 MuSig2).
 	P2tr,
-	/// BIP 360 Hashcover `0xc0` double-bagged 2-of-2 (`SHRINCS + secp256k1`) + TRUC v3 P2A.
-	P2mrHybrid,
-	/// BIP 360 Hashcover `0xc0` double-bagged 2-of-2 (`MuSig2 + SHRINCS`) + TRUC v3 P2A.
-	P2mrMusig2,
-	/// BIP 360 Hashcover `0xc0` pure SHRINCS post-quantum channel + TRUC v3 P2A.
-	P2mrShrincs,
-	/// BIP 360 Hashstone `0xc0` triple-bagged (`secp256k1 + P-521 + SHRINCS`) + TRUC v3 P2A.
-	P2mrTripleBagged,
-	/// BIP 360 Hashstone `0xc0` double-bagged (`P-521 + SHRINCS`) + TRUC v3 P2A.
-	P2mrP521Shrincs,
-	/// BIP 360 Hashstone `0xc0` stateless double-bagged (`secp256k1 + P-521`) + TRUC v3 P2A.
-	P2mrEccP521,
-	/// BIP 360 Hashstone `0xc0` stateless pure P-521 Schnorr + TRUC v3 P2A.
-	P2mrP521,
-	/// BIP 360 Hashstone `0xc0` 2-leaf tree (`secp256k1 + P-521` stateless normal path +
-	/// `SHRINCS` quantum-emergency fallback leaf) + TRUC v3 P2A.
+	/// Tier 1 BIP 360 Hashstone `0xc0` 2-leaf tree (`secp256k1 + P-521` MuSig2 fast leaf +
+	/// triple-bagged `secp256k1 + P-521 + SHRINCS` quantum-emergency leaf) + TRUC v3 P2A.
 	P2mrHashstoneTree,
+	/// Tier 2 BIP 360 P-521 `0xc0` 2-leaf tree (`P-521` MuSig2 fast leaf +
+	/// `P-521 + SHRINCS` quantum-emergency leaf, Delving Bitcoin #3575) + TRUC v3 P2A.
+	P2mrP521Tree,
 }
 
 impl From<lightning::types::features::ChannelCryptoType> for ChannelCryptoType {
@@ -491,18 +480,85 @@ impl From<lightning::types::features::ChannelCryptoType> for ChannelCryptoType {
 		match value {
 			lightning::types::features::ChannelCryptoType::P2wsh => Self::P2wsh,
 			lightning::types::features::ChannelCryptoType::P2tr => Self::P2tr,
-			lightning::types::features::ChannelCryptoType::P2mrHybrid => Self::P2mrHybrid,
-			lightning::types::features::ChannelCryptoType::P2mrMusig2 => Self::P2mrMusig2,
-			lightning::types::features::ChannelCryptoType::P2mrShrincs => Self::P2mrShrincs,
-			lightning::types::features::ChannelCryptoType::P2mrTripleBagged => {
-				Self::P2mrTripleBagged
-			},
-			lightning::types::features::ChannelCryptoType::P2mrP521Shrincs => Self::P2mrP521Shrincs,
-			lightning::types::features::ChannelCryptoType::P2mrEccP521 => Self::P2mrEccP521,
-			lightning::types::features::ChannelCryptoType::P2mrP521 => Self::P2mrP521,
 			lightning::types::features::ChannelCryptoType::P2mrHashstoneTree => {
 				Self::P2mrHashstoneTree
 			},
+			lightning::types::features::ChannelCryptoType::P2mrP521Tree => Self::P2mrP521Tree,
+		}
+	}
+}
+
+/// Lifecycle phase of a post-quantum Hashcover/Hashstone P2MR channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PqChannelLifecyclePhase {
+	/// Sent `pq_open_channel`, awaiting `pq_accept_channel`.
+	AwaitingAccept,
+	/// Exchanged keys, awaiting funding transaction and initial commitment signatures.
+	AwaitingFunding,
+	/// Funding signed, awaiting confirmation and `pq_channel_ready`.
+	AwaitingReady,
+	/// Active operational PQ channel.
+	Normal,
+	/// Cooperatively or unilaterally closed.
+	Closed,
+}
+
+impl From<crate::pq::PqChannelPhase> for PqChannelLifecyclePhase {
+	fn from(value: crate::pq::PqChannelPhase) -> Self {
+		match value {
+			crate::pq::PqChannelPhase::AwaitingAccept => Self::AwaitingAccept,
+			crate::pq::PqChannelPhase::AwaitingFunding => Self::AwaitingFunding,
+			crate::pq::PqChannelPhase::AwaitingReady => Self::AwaitingReady,
+			crate::pq::PqChannelPhase::Normal => Self::Normal,
+			crate::pq::PqChannelPhase::Closed => Self::Closed,
+		}
+	}
+}
+
+/// Summary details of a live post-quantum P2MR channel managed by [`crate::Node`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PqChannelSummary {
+	/// Channel identifier.
+	pub channel_id: ChannelId,
+	/// Counterparty node public key.
+	pub counterparty_node_id: PublicKey,
+	/// Negotiated post-quantum channel crypto type.
+	pub channel_crypto_type: ChannelCryptoType,
+	/// Current lifecycle phase.
+	pub phase: PqChannelLifecyclePhase,
+	/// True if this node initiated the channel open.
+	pub is_opener: bool,
+	/// Channel capacity in satoshis.
+	pub funding_satoshis: u64,
+	/// Funding outpoint once generated.
+	pub funding_outpoint: Option<OutPoint>,
+	/// Local balance in millisatoshis.
+	pub local_balance_msat: u64,
+	/// Remote balance in millisatoshis.
+	pub remote_balance_msat: u64,
+	/// Number of in-flight HTLCs.
+	pub active_htlcs: u32,
+	/// Active funding key generation (`0` initially, incremented per PQ splice).
+	pub funding_gen: u32,
+	/// Remaining compact stateful SHRINCS signatures on the active funding key.
+	pub shrincs_funding_remaining: Option<u64>,
+}
+
+impl From<crate::pq::PqChannelDetails> for PqChannelSummary {
+	fn from(value: crate::pq::PqChannelDetails) -> Self {
+		Self {
+			channel_id: value.channel_id,
+			counterparty_node_id: value.counterparty_node_id,
+			channel_crypto_type: value.channel_crypto_type.into(),
+			phase: value.phase.into(),
+			is_opener: value.is_opener,
+			funding_satoshis: value.funding_satoshis,
+			funding_outpoint: value.funding_outpoint,
+			local_balance_msat: value.local_balance_msat,
+			remote_balance_msat: value.remote_balance_msat,
+			active_htlcs: value.active_htlcs.min(u32::MAX as usize) as u32,
+			funding_gen: value.funding_gen,
+			shrincs_funding_remaining: value.shrincs_funding_remaining,
 		}
 	}
 }

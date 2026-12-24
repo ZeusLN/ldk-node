@@ -43,22 +43,22 @@ p521-hd-draft4 = ["bdk_wallet/p521-hd-draft4"]
 #lightning-liquidity = { version = "0.2.0", features = ["std"] }
 #lightning-macros = { version = "0.2.0" }
 
-lightning = { git = "https://github.com/ZeusLN/rust-lightning", rev = "f9d98703345d21ca1ee9f5a8bcf1fd9402f178b5", features = ["std", "pq_channels", "pq_p2p"] }
-lightning-types = { git = "https://github.com/ZeusLN/rust-lightning", rev = "f9d98703345d21ca1ee9f5a8bcf1fd9402f178b5" }
-lightning-invoice = { git = "https://github.com/ZeusLN/rust-lightning", rev = "f9d98703345d21ca1ee9f5a8bcf1fd9402f178b5", features = ["std"] }
-lightning-net-tokio = { git = "https://github.com/ZeusLN/rust-lightning", rev = "f9d98703345d21ca1ee9f5a8bcf1fd9402f178b5" }
-lightning-persister = { git = "https://github.com/ZeusLN/rust-lightning", rev = "f9d98703345d21ca1ee9f5a8bcf1fd9402f178b5", features = ["tokio"] }
-lightning-background-processor = { git = "https://github.com/ZeusLN/rust-lightning", rev = "f9d98703345d21ca1ee9f5a8bcf1fd9402f178b5" }
-lightning-rapid-gossip-sync = { git = "https://github.com/ZeusLN/rust-lightning", rev = "f9d98703345d21ca1ee9f5a8bcf1fd9402f178b5" }
-lightning-block-sync = { git = "https://github.com/ZeusLN/rust-lightning", rev = "f9d98703345d21ca1ee9f5a8bcf1fd9402f178b5", features = ["rest-client", "rpc-client", "tokio"] }
-lightning-transaction-sync = { git = "https://github.com/ZeusLN/rust-lightning", rev = "f9d98703345d21ca1ee9f5a8bcf1fd9402f178b5", features = ["esplora-async-https", "time", "electrum-rustls-ring", "allow_electrum_sync"] }
-lightning-liquidity = { git = "https://github.com/ZeusLN/rust-lightning", rev = "f9d98703345d21ca1ee9f5a8bcf1fd9402f178b5", features = ["std"] }
-lightning-macros = { git = "https://github.com/ZeusLN/rust-lightning", rev = "f9d98703345d21ca1ee9f5a8bcf1fd9402f178b5" }
+lightning = { git = "https://github.com/ZeusLN/rust-lightning", rev = "31033581ad7381e73887565a429aebd0496e76ec", features = ["std", "pq_channels", "pq_p2p"] }
+lightning-types = { git = "https://github.com/ZeusLN/rust-lightning", rev = "31033581ad7381e73887565a429aebd0496e76ec" }
+lightning-invoice = { git = "https://github.com/ZeusLN/rust-lightning", rev = "31033581ad7381e73887565a429aebd0496e76ec", features = ["std"] }
+lightning-net-tokio = { git = "https://github.com/ZeusLN/rust-lightning", rev = "31033581ad7381e73887565a429aebd0496e76ec", features = ["pq_p2p"] }
+lightning-persister = { git = "https://github.com/ZeusLN/rust-lightning", rev = "31033581ad7381e73887565a429aebd0496e76ec", features = ["tokio"] }
+lightning-background-processor = { git = "https://github.com/ZeusLN/rust-lightning", rev = "31033581ad7381e73887565a429aebd0496e76ec" }
+lightning-rapid-gossip-sync = { git = "https://github.com/ZeusLN/rust-lightning", rev = "31033581ad7381e73887565a429aebd0496e76ec" }
+lightning-block-sync = { git = "https://github.com/ZeusLN/rust-lightning", rev = "31033581ad7381e73887565a429aebd0496e76ec", features = ["rest-client", "rpc-client", "tokio"] }
+lightning-transaction-sync = { git = "https://github.com/ZeusLN/rust-lightning", rev = "31033581ad7381e73887565a429aebd0496e76ec", features = ["esplora-async-https", "time", "electrum-rustls-ring", "allow_electrum_sync"] }
+lightning-liquidity = { git = "https://github.com/ZeusLN/rust-lightning", rev = "31033581ad7381e73887565a429aebd0496e76ec", features = ["std"] }
+lightning-macros = { git = "https://github.com/ZeusLN/rust-lightning", rev = "31033581ad7381e73887565a429aebd0496e76ec" }
 
 bdk_chain = { version = "0.23.0", default-features = false, features = ["std"] }
 bdk_esplora = { version = "0.22.0", default-features = false, features = ["async-https-rustls", "tokio"]}
 bdk_electrum = { version = "0.24.0", default-features = false, features = ["use-rustls-ring"]}
-bdk_wallet = { git = "https://github.com/ZeusLN/bdk-hashstone", rev = "c064e1ec4e1f0011aec83c8a425a8f195d57a27f", default-features = false, features = ["std"] }
+bdk_wallet = { git = "https://github.com/ZeusLN/bdk-hashstone", rev = "4d8946acd12363f7efb778c81a5b775d859bbb5c", default-features = false, features = ["std"] }
 
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rustls = { version = "0.23", default-features = false }
@@ -87,7 +87,7 @@ prost = { version = "0.11.6", default-features = false}
 winapi = { version = "0.3", features = ["winbase"] }
 
 [dev-dependencies]
-lightning = { git = "https://github.com/ZeusLN/rust-lightning", rev = "f9d98703345d21ca1ee9f5a8bcf1fd9402f178b5", features = ["std", "pq_channels", "pq_p2p", "_test_utils"] }
+lightning = { git = "https://github.com/ZeusLN/rust-lightning", rev = "31033581ad7381e73887565a429aebd0496e76ec", features = ["std", "pq_channels", "pq_p2p", "_test_utils"] }
 proptest = "1.0.0"
 regex = "1.5.6"
 criterion = { version = "0.7.0", features = ["async_tokio"] }
@@ -136,7 +136,7 @@ name = "payments"
 harness = false
 
 [patch.crates-io]
-miniscript = { git = "https://github.com/ZeusLN/bdk-hashstone", rev = "44ef889c056756ba33de39ffda7307c3f4876b14" }
+miniscript = { git = "https://github.com/ZeusLN/bdk-hashstone", rev = "4686cd7d24af4680753ccf55932dc7a3b58cf461" }
 
 #lightning = { path = "../rust-lightning/lightning" }
 #lightning-types = { path = "../rust-lightning/lightning-types" }
